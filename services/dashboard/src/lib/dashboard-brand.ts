@@ -12,8 +12,8 @@ export interface DashboardBrand {
 }
 
 export const DEFAULT_DASHBOARD_BRAND: DashboardBrand = {
-  name: "カボス",
-  shortName: "カボス",
+  name: "録音カボス",
+  shortName: "録音カボス",
   slug: "kabosu",
   locale: "ja",
   botName: "カボス",
@@ -22,6 +22,9 @@ export const DEFAULT_DASHBOARD_BRAND: DashboardBrand = {
 
 const KABOSU_DASHBOARD_ISSUE_URL =
   "https://github.com/FoundD-oka/generic_tldv/issues/new?template=bug_report.md";
+
+// 旧製品名「カボス」だけを設定した環境も、同じカボス系ブランドとして扱う。
+const KABOSU_BRAND_NAMES = new Set([DEFAULT_DASHBOARD_BRAND.name, "カボス"]);
 
 type Env = Record<string, string | undefined>;
 
@@ -45,7 +48,7 @@ export function resolveDashboardBrand(env: Env = {}): DashboardBrand {
     firstNonEmpty(env.DASHBOARD_BRAND_NAME, env.NEXT_PUBLIC_DASHBOARD_BRAND_NAME) ||
     DEFAULT_DASHBOARD_BRAND.name;
   const defaultSlug =
-    name === DEFAULT_DASHBOARD_BRAND.name
+    KABOSU_BRAND_NAMES.has(name)
       ? DEFAULT_DASHBOARD_BRAND.slug
       : slugify(name) || "custom-dashboard";
   const slug =
@@ -67,7 +70,7 @@ export function resolveDashboardBrand(env: Env = {}): DashboardBrand {
     firstNonEmpty(env.DEFAULT_BOT_NAME, env.DASHBOARD_BRAND_BOT_NAME) ||
     (slug === DEFAULT_DASHBOARD_BRAND.slug ? DEFAULT_DASHBOARD_BRAND.botName : name);
   const isKabosuBrand =
-    slug === "kabosu" || name === "カボス" || shortName === "カボス" || botName === "カボス";
+    slug === "kabosu" || KABOSU_BRAND_NAMES.has(name) || shortName === "カボス" || botName === "カボス";
   const defaultIssueUrl =
     isKabosuBrand ? KABOSU_DASHBOARD_ISSUE_URL : DEFAULT_DASHBOARD_BRAND.issueUrl;
 

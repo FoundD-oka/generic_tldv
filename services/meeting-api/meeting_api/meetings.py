@@ -1178,6 +1178,9 @@ async def request_bot(
         bot_config["defaultAvatarUrl"] = req.default_avatar_url
     if os.getenv("SHOW_AVATAR", "true").lower() == "false":
         bot_config["showAvatar"] = False
+    # 録音カボス: Bot の仮想カメラに「録画中」の告知画像を映す。既定は従来どおり OFF。
+    if os.getenv("BOT_CAMERA_ENABLED", "false").lower() == "true":
+        bot_config["cameraEnabled"] = True
     if meeting_data.get("capture_modes"):
         bot_config["captureModes"] = meeting_data["capture_modes"]
     if req.authenticated:

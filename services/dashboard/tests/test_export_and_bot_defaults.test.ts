@@ -49,7 +49,7 @@ describe("exportToTxt", () => {
     expect(output).toContain("参加者: 岡田, 佐藤");
     expect(output).toContain("文字起こし");
     expect(output).toContain("[00:03] 岡田:");
-    expect(output).toContain("生成元: カボス ダッシュボード");
+    expect(output).toContain("生成元: 録音カボス ダッシュボード");
   });
 });
 

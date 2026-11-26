@@ -89,7 +89,7 @@ export function exportToTxt(meeting: Meeting, segments: TranscriptSegment[]): st
 
   output += "\n" + "=".repeat(60) + "\n";
   output += `エクスポート日時: ${format(new Date(), "yyyy年M月d日 HH:mm", { locale: ja })}\n`;
-  output += `生成元: カボス ダッシュボード\n`;
+  output += `生成元: 録音カボス ダッシュボード\n`;
   output += "=".repeat(60) + "\n";
 
   return output;
