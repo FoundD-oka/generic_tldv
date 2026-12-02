@@ -375,6 +375,9 @@ services:
       - MAX_RECORDING_LANES=${MAX_RECORDING_LANES:-8}
       # 録音カボス: Bot の仮想カメラに「録画中」の告知画像を映す
       - BOT_CAMERA_ENABLED=${BOT_CAMERA_ENABLED:-true}
+      # 録音カボス: 手動参加の Bot も保存済み Google ログインで Meet に入る。
+      # スイッチは calendar-service の自動参加と共通（未設定なら false のまま）。
+      - BOT_MEET_AUTHENTICATED_DEFAULT=${KABOSU_MEET_AUTHENTICATED:-false}
       # Issue #25 BUG-016 — these bound the deferred lane-STT cost cap; were
       # previously read via os.getenv in final_transcription.py but never
       # wired into this service's environment, so operator .env values were

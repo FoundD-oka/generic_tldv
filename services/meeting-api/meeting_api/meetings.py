@@ -406,6 +406,22 @@ class _SpawnRetryableError(Exception):
     """Runtime API spawn failure that is provably safe to resend."""
 
 
+def _resolve_authenticated_join(req: "MeetingCreate") -> bool:
+    """Bot を保存済みの Google ログインで参加させるかを決める。
+
+    リクエストが authenticated を明示していればその値に従う。
+    明示がなく、BOT_MEET_AUTHENTICATED_DEFAULT=true の Google Meet 参加なら True にする。
+    ダッシュボードからの手動参加は authenticated を送らないため、この既定がないと
+    ゲスト参加になり、Google 側の判定で入室できないことがある。
+    """
+    if "authenticated" in req.model_fields_set and req.authenticated is not None:
+        return bool(req.authenticated)
+    platform = getattr(req.platform, "value", req.platform)
+    if platform != "google_meet":
+        return False
+    return os.getenv("BOT_MEET_AUTHENTICATED_DEFAULT", "false").lower() == "true"
+
+
 def _spawn_is_retryable(exc: Exception) -> bool:
     """Only resend when the request is known not to have created a container.
 
@@ -998,8 +1014,11 @@ async def request_bot(
 
     # Create meeting record
     meeting_data: Dict[str, Any] = {}
+    use_authenticated_join = _resolve_authenticated_join(req)
     if "authenticated" in req.model_fields_set and req.authenticated is not None:
         meeting_data["authenticated"] = bool(req.authenticated)
+    elif use_authenticated_join:
+        meeting_data["authenticated"] = True
     if req.passcode:
         meeting_data["passcode"] = req.passcode
     if req.meeting_url:
@@ -1183,7 +1202,7 @@ async def request_bot(
         bot_config["cameraEnabled"] = True
     if meeting_data.get("capture_modes"):
         bot_config["captureModes"] = meeting_data["capture_modes"]
-    if req.authenticated:
+    if use_authenticated_join:
         minio_endpoint = os.environ.get("MINIO_ENDPOINT", "minio:9000")
         minio_secure = os.environ.get("MINIO_SECURE", "false").lower() == "true"
         s3_endpoint_url = f"{'https' if minio_secure else 'http'}://{minio_endpoint}"
