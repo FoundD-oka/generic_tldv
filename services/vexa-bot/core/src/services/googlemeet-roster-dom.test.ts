@@ -76,6 +76,18 @@ async function main(): Promise<void> {
       <div id="migrating" data-participant-id="migrating" class="speaking">
         <span class="notranslate">Migrating Person</span>
       </div>
+      <div id="bot-self-tile" data-participant-id="bot-self-tile" class="speaking">
+        <button aria-label="背景とエフェクト"></button>
+      </div>
+      <div data-participant-id="presentation-ja">
+        <button aria-label="メイン画面の Silent Person さんの共有画面の固定を解除します"></button>
+      </div>
+      <div data-participant-id="presentation-ja-pin">
+        <button aria-label="Silent Person さんの共有画面をメイン画面に固定します"></button>
+      </div>
+      <div data-participant-id="presentation-en">
+        <button aria-label="Unpin Silent Person's presentation from your main screen"></button>
+      </div>
     </div>
   `);
   await page.evaluate(() => {
@@ -171,6 +183,23 @@ async function main(): Promise<void> {
     'stale tile observer cannot emit END after the tile moves into People panel',
     speakerEvents.filter((event: any) => event.participant_name === 'Migrating Person').map((event: any) => event.event_type),
     ['SPEAKER_START'],
+  );
+
+  const allNames = [...names, ...namesAfterButtonReplacement];
+  expect(
+    'Meet control labels are never accumulated as participant names',
+    allNames.filter((name) => /背景とエフェクト|固定|main screen/i.test(name)),
+    [],
+  );
+  expect(
+    'bot self tile without a name span is reported under the bot name',
+    speakerEvents.some((event: any) => event.participant_name === 'Kabosu'),
+    true,
+  );
+  expect(
+    'Meet control labels never appear as speaker names',
+    speakerEvents.filter((event: any) => /背景とエフェクト|固定|main screen/i.test(event.participant_name)),
+    [],
   );
 
   await closeRecording(page, browser, recordingRun);
