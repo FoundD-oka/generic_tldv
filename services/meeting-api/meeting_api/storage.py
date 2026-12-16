@@ -10,6 +10,8 @@ available for testing without object storage.
 
 import os
 import logging
+import math
+import threading
 from abc import ABC, abstractmethod
 from typing import Optional
 
@@ -285,6 +287,52 @@ class MinIOStorageClient(StorageClient):
         return keys
 
 
+# GCS upload tuning. Left at SDK defaults, anything above 8 MiB goes up as a
+# single 100 MiB resumable request bounded by a 60 s socket timeout, and a
+# retry restarts that whole request. On the production uplink (~0.4 MB/s
+# measured 2026-12-16) a 90 MB MP3 or long-meeting master can then never be
+# stored. Sending fixed-size chunks keeps each request well inside the
+# timeout, and the SDK retries a failed chunk on its own.
+GCS_UPLOAD_CHUNK_BYTES_DEFAULT = 8 * 1024 * 1024
+GCS_UPLOAD_TIMEOUT_SECONDS_DEFAULT = 120.0
+# The SDK rejects chunk sizes that are not a multiple of 256 KiB.
+GCS_CHUNK_SIZE_MULTIPLE = 256 * 1024
+
+
+def _gcs_upload_chunk_bytes() -> int:
+    raw = (os.environ.get("GCS_UPLOAD_CHUNK_BYTES") or "").strip()
+    if not raw:
+        return GCS_UPLOAD_CHUNK_BYTES_DEFAULT
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value <= 0:
+        logger.warning(
+            "Ignoring invalid GCS_UPLOAD_CHUNK_BYTES=%r; using %d",
+            raw, GCS_UPLOAD_CHUNK_BYTES_DEFAULT,
+        )
+        return GCS_UPLOAD_CHUNK_BYTES_DEFAULT
+    return max(GCS_CHUNK_SIZE_MULTIPLE, value - value % GCS_CHUNK_SIZE_MULTIPLE)
+
+
+def _gcs_upload_timeout_seconds() -> float:
+    raw = (os.environ.get("GCS_UPLOAD_TIMEOUT_SECONDS") or "").strip()
+    if not raw:
+        return GCS_UPLOAD_TIMEOUT_SECONDS_DEFAULT
+    try:
+        value = float(raw)
+    except ValueError:
+        value = 0.0
+    if not math.isfinite(value) or value <= 0:
+        logger.warning(
+            "Ignoring invalid GCS_UPLOAD_TIMEOUT_SECONDS=%r; using %s",
+            raw, GCS_UPLOAD_TIMEOUT_SECONDS_DEFAULT,
+        )
+        return GCS_UPLOAD_TIMEOUT_SECONDS_DEFAULT
+    return value
+
+
 class GCSStorageClient(StorageClient):
     """Native Google Cloud Storage client (google-cloud-storage SDK).
 
@@ -317,7 +365,10 @@ class GCSStorageClient(StorageClient):
         # Optional explicit signing SA email; otherwise we derive it from the
         # ADC credentials' service_account_email when signing.
         self.signing_sa = (os.environ.get("GCS_SIGNING_SERVICE_ACCOUNT") or "").strip() or None
-        self._signing_credentials = None  # lazy, cached after first refresh
+        self._signing_credentials = None  # lazy; token refreshed when it expires
+        self._signing_lock = threading.Lock()
+        self.upload_chunk_bytes = _gcs_upload_chunk_bytes()
+        self.upload_timeout_seconds = _gcs_upload_timeout_seconds()
 
         if client is None:
             try:
@@ -337,17 +388,28 @@ class GCSStorageClient(StorageClient):
     def _blob(self, path: str):
         return self.bucket.blob(path)
 
-    def upload_file(self, path: str, data: bytes, content_type: str = "application/octet-stream") -> str:
+    def _upload_blob(self, path: str):
+        # Objects up to 8 MiB still go up in one multipart request; only
+        # larger ones are split into chunks of this size.
         blob = self._blob(path)
-        blob.upload_from_string(data, content_type=content_type)
+        blob.chunk_size = self.upload_chunk_bytes
+        return blob
+
+    def upload_file(self, path: str, data: bytes, content_type: str = "application/octet-stream") -> str:
+        blob = self._upload_blob(path)
+        blob.upload_from_string(
+            data, content_type=content_type, timeout=self.upload_timeout_seconds
+        )
         logger.info(f"Uploaded {len(data)} bytes to gs://{self.bucket_name}/{path}")
         return path
 
     def upload_file_path(self, key: str, src_file_path: str, content_type: str = "application/octet-stream") -> str:
-        """Stream-upload from a local file path. The SDK chunks the upload so
-        memory stays bounded regardless of file size."""
-        blob = self._blob(key)
-        blob.upload_from_filename(src_file_path, content_type=content_type)
+        """Stream-upload from a local file path in upload_chunk_bytes chunks,
+        so memory stays bounded and each request fits the timeout."""
+        blob = self._upload_blob(key)
+        blob.upload_from_filename(
+            src_file_path, content_type=content_type, timeout=self.upload_timeout_seconds
+        )
         size = os.path.getsize(src_file_path)
         logger.info(f"Uploaded {size} bytes to gs://{self.bucket_name}/{key} (streamed from {src_file_path})")
         return key
@@ -387,14 +449,21 @@ class GCSStorageClient(StorageClient):
         return dest_file_path
 
     def _get_signing_credentials(self):
-        if self._signing_credentials is not None:
-            return self._signing_credentials
-        import google.auth
-        from google.auth.transport.requests import Request as GoogleAuthRequest
-        creds, _ = google.auth.default()
-        creds.refresh(GoogleAuthRequest())
-        self._signing_credentials = creds
-        return creds
+        # signBlob is called with the credentials' access token, which
+        # expires after about an hour. Reusing the first token forever made
+        # every signed URL fail with 401 after that hour (2026-12-16) and sent
+        # all playback through the /raw proxy. google-auth reports a token as
+        # invalid a few minutes before it expires, so refresh then.
+        with self._signing_lock:
+            creds = self._signing_credentials
+            if creds is None:
+                import google.auth
+                creds, _ = google.auth.default()
+                self._signing_credentials = creds
+            if not creds.valid:
+                from google.auth.transport.requests import Request as GoogleAuthRequest
+                creds.refresh(GoogleAuthRequest())
+            return creds
 
     def get_presigned_url(self, path: str, expires: int = 3600):
         # V4 signed URL via IAM signBlob — works under Workload Identity with no

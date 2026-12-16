@@ -24,16 +24,24 @@ class _FakeBlob:
         self._counters = counters
         self._bucket = bucket
         self.name = name
+        self.chunk_size = None
 
     @property
     def size(self):
         data = self._store.get((self._bucket, self.name))
         return len(data) if data is not None else None
 
-    def upload_from_string(self, data, content_type=None):
+    def _record_upload(self, method, timeout):
+        self._counters["uploads"].append(
+            {"method": method, "name": self.name, "chunk_size": self.chunk_size, "timeout": timeout}
+        )
+
+    def upload_from_string(self, data, content_type=None, timeout=60):
+        self._record_upload("upload_from_string", timeout)
         self._store[(self._bucket, self.name)] = bytes(data)
 
-    def upload_from_filename(self, src, content_type=None):
+    def upload_from_filename(self, src, content_type=None, timeout=60):
+        self._record_upload("upload_from_filename", timeout)
         with open(src, "rb") as fh:
             self._store[(self._bucket, self.name)] = fh.read()
 
@@ -57,6 +65,7 @@ class _FakeBlob:
         return (self._bucket, self.name) in self._store
 
     def generate_signed_url(self, **kwargs):
+        self._counters["signed_url_tokens"].append(kwargs.get("access_token"))
         return f"https://signed.example/{self._bucket}/{self.name}?sig=1"
 
 
@@ -79,7 +88,12 @@ class _FakeBucket:
 class FakeGCSClient:
     def __init__(self):
         self.store = {}
-        self.counters = {"download_as_bytes": 0, "get_blob": 0}
+        self.counters = {
+            "download_as_bytes": 0,
+            "get_blob": 0,
+            "uploads": [],
+            "signed_url_tokens": [],
+        }
 
     def bucket(self, name):
         return _FakeBucket(self.store, self.counters, name)
@@ -156,6 +170,77 @@ def test_upload_and_download_file_path(gcs, tmp_path):
     assert dest.read_bytes() == b"streamed-bytes"
 
 
+# --------------------------------------------------------------------------
+# Upload chunking — large objects must fit a slow uplink (2026-12-16)
+# --------------------------------------------------------------------------
+
+def _clear_upload_env(monkeypatch):
+    monkeypatch.delenv("GCS_UPLOAD_CHUNK_BYTES", raising=False)
+    monkeypatch.delenv("GCS_UPLOAD_TIMEOUT_SECONDS", raising=False)
+
+
+def test_uploads_send_8mib_chunks_with_a_per_request_timeout(monkeypatch, tmp_path):
+    # SDK defaults send a 90 MB file as ONE 100 MiB request under a 60 s
+    # timeout, which a ~0.4 MB/s uplink cannot finish. Both upload paths
+    # must set an explicit chunk size and timeout instead.
+    _clear_upload_env(monkeypatch)
+    fake = FakeGCSClient()
+    client = GCSStorageClient(bucket="test-bucket", client=fake)
+    src = tmp_path / "audio.mp3"
+    src.write_bytes(b"mp3")
+
+    client.upload_file_path("a.mp3", str(src), content_type="audio/mpeg")
+    client.upload_file("b.wav", b"wav", content_type="audio/wav")
+
+    assert fake.counters["uploads"] == [
+        {"method": "upload_from_filename", "name": "a.mp3", "chunk_size": 8 * 1024 * 1024, "timeout": 120.0},
+        {"method": "upload_from_string", "name": "b.wav", "chunk_size": 8 * 1024 * 1024, "timeout": 120.0},
+    ]
+
+
+def test_upload_tuning_env_overrides_are_rounded_to_sdk_rules(monkeypatch):
+    _clear_upload_env(monkeypatch)
+    monkeypatch.setenv("GCS_UPLOAD_CHUNK_BYTES", "1000000")
+    monkeypatch.setenv("GCS_UPLOAD_TIMEOUT_SECONDS", "300")
+    client = GCSStorageClient(bucket="test-bucket", client=FakeGCSClient())
+    # Rounded down to a multiple of 256 KiB, which the SDK requires.
+    assert client.upload_chunk_bytes == 3 * 256 * 1024
+    assert client.upload_timeout_seconds == 300.0
+
+    monkeypatch.setenv("GCS_UPLOAD_CHUNK_BYTES", "1")
+    client = GCSStorageClient(bucket="test-bucket", client=FakeGCSClient())
+    assert client.upload_chunk_bytes == 256 * 1024
+
+
+@pytest.mark.parametrize("chunk_raw", ["abc", "0", "-5"])
+@pytest.mark.parametrize("timeout_raw", ["abc", "0", "-1", "inf", "nan"])
+def test_invalid_upload_tuning_falls_back_to_defaults_with_warning(
+    monkeypatch, caplog, chunk_raw, timeout_raw
+):
+    _clear_upload_env(monkeypatch)
+    monkeypatch.setenv("GCS_UPLOAD_CHUNK_BYTES", chunk_raw)
+    monkeypatch.setenv("GCS_UPLOAD_TIMEOUT_SECONDS", timeout_raw)
+    with caplog.at_level(logging.WARNING):
+        client = GCSStorageClient(bucket="test-bucket", client=FakeGCSClient())
+    assert client.upload_chunk_bytes == storage_mod.GCS_UPLOAD_CHUNK_BYTES_DEFAULT
+    assert client.upload_timeout_seconds == storage_mod.GCS_UPLOAD_TIMEOUT_SECONDS_DEFAULT
+    messages = " ".join(r.message for r in caplog.records)
+    assert "GCS_UPLOAD_CHUNK_BYTES" in messages
+    assert "GCS_UPLOAD_TIMEOUT_SECONDS" in messages
+
+
+@pytest.mark.parametrize("chunk_raw", [None, "1000000", "1", "123456789"])
+def test_chunk_sizes_are_accepted_by_the_real_sdk(monkeypatch, chunk_raw):
+    gcs_sdk = pytest.importorskip("google.cloud.storage")
+    _clear_upload_env(monkeypatch)
+    if chunk_raw is not None:
+        monkeypatch.setenv("GCS_UPLOAD_CHUNK_BYTES", chunk_raw)
+    blob = gcs_sdk.Blob("k", bucket=None)
+    # The real setter raises ValueError for sizes the API would reject.
+    blob.chunk_size = storage_mod._gcs_upload_chunk_bytes()
+    assert blob.chunk_size % (256 * 1024) == 0
+
+
 def test_list_objects_sorted(gcs):
     client, _ = gcs
     for k in ["p/000002.bin", "p/000000.bin", "p/000001.bin", "other/x"]:
@@ -220,6 +305,76 @@ def test_presigned_url_returns_none_when_signing_unavailable(gcs, monkeypatch, c
     # None signals the caller to fall back to /raw — and it is logged, not silent.
     assert url is None
     assert any("signed-URL generation unavailable" in r.message for r in caplog.records)
+
+
+class _ExpiringCreds:
+    """google-auth style credentials whose token can be expired on demand."""
+
+    service_account_email = None
+
+    def __init__(self):
+        self.token = None
+        self.expired = False
+        self.refreshes = 0
+
+    @property
+    def valid(self):
+        return self.token is not None and not self.expired
+
+    def refresh(self, request):
+        self.refreshes += 1
+        self.token = f"tok-{self.refreshes}"
+        self.expired = False
+
+
+def test_signing_refreshes_the_token_after_it_expires(gcs, monkeypatch):
+    # The first token used to be cached forever, so every signed URL after
+    # about an hour failed with 401 and playback fell back to /raw.
+    google_auth = pytest.importorskip("google.auth")
+    client, fake = gcs
+    client.signing_sa = "signer@example.iam.gserviceaccount.com"
+    client.upload_file("k", b"x")
+    creds = _ExpiringCreds()
+    defaults = []
+
+    def _default():
+        defaults.append(1)
+        return creds, "project"
+
+    monkeypatch.setattr(google_auth, "default", _default)
+
+    assert client.get_presigned_url("k") is not None
+    assert client.get_presigned_url("k") is not None
+    creds.expired = True
+    assert client.get_presigned_url("k") is not None
+
+    # ADC is loaded once; the token is refreshed only when it is invalid.
+    assert len(defaults) == 1
+    assert creds.refreshes == 2
+    assert fake.counters["signed_url_tokens"] == ["tok-1", "tok-1", "tok-2"]
+
+
+def test_signing_retries_after_a_failed_refresh(gcs, monkeypatch, caplog):
+    google_auth = pytest.importorskip("google.auth")
+    client, fake = gcs
+    client.signing_sa = "signer@example.iam.gserviceaccount.com"
+    client.upload_file("k", b"x")
+    creds = _ExpiringCreds()
+    real_refresh = creds.refresh
+    failures = [RuntimeError("token endpoint unreachable")]
+
+    def _flaky_refresh(request):
+        if failures:
+            raise failures.pop()
+        real_refresh(request)
+
+    creds.refresh = _flaky_refresh
+    monkeypatch.setattr(google_auth, "default", lambda: (creds, "project"))
+
+    with caplog.at_level(logging.WARNING):
+        assert client.get_presigned_url("k") is None
+    assert client.get_presigned_url("k") is not None
+    assert fake.counters["signed_url_tokens"] == ["tok-1"]
 
 
 # --------------------------------------------------------------------------

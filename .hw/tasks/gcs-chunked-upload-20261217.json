@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "id": "gcs-chunked-upload-20261217",
+  "request": "議事録の録音MP3がダウンロードできない原因を調べ、案A（GCS保存の分割送信）と案C（署名URLの認証トークン更新）で直して、コミットしてmainへプッシュする",
+  "original_request": "議事録のmp3をダウンロードしているんだけど、できないのよ。原因調べて",
+  "confirmed": [
+    "2026-12-16、会議157（約1時間35分）のMP3要求が3回とも500になった。原因は変換後のMP3（約91MB）をGCSへ保存するアップロードで、'Timeout of 120.0s exceeded ... The write operation timed out' で止まっていた",
+    "google-cloud-storage 3.12.1（本番イメージ）は8MiBを超えるとresumable uploadになり、chunk_size未指定だと100MiBを1リクエストで送る。timeoutの既定は60秒で、各チャンクのリクエストに渡される",
+    "本番ホストの上りは2026-12-16深夜の実測で約0.4MB/s、下りは約7.7MB/s",
+    "署名URLは認証情報が authorized_user で、最初に取得したトークンを使い回していたため、約1時間後から signBlob が401になっていた。新しく取得したトークンでは署名でき、署名URLから206で読めた",
+    "同じ upload_file_path は会議後の WebM master 保存、video_mux の出力保存でも使う。upload_file は WAV master とBotの録音断片（数KB）の保存で使う"
+  ],
+  "purpose": "長い会議のMP3ダウンロードと会議後の録音保存を、本番の細い上り回線（夜は約0.4MB/s）でも失敗させない。録音の署名URLが1時間を過ぎて使えなくなり、再生やダウンロードが本番ホストの細い上りを経由する状態もなくす",
+  "acceptance": [
+    "GCSへ8MiBを超えるファイルを保存するとき、upload_file と upload_file_path の両方で chunk_size を8MiB、1リクエストのtimeoutを120秒にして送る",
+    "8MiB以下のファイルは従来どおり1回のマルチパート送信になる（SDKの分岐を変えない）",
+    "GCS_UPLOAD_CHUNK_BYTES / GCS_UPLOAD_TIMEOUT_SECONDS で値を変えられる。チャンクは256KiBの倍数に切り下げ、不正値は既定値に戻して警告を出す",
+    "署名URL用の認証情報は、トークンが無効または期限切れ間近（google-auth の valid が False）のときだけ取り直す。ADCの読み込みは1回にする",
+    "トークンの取り直しに失敗したら従来どおり None を返して /raw へフォールバックし、次の呼び出しで再試行する",
+    "MinIO・ローカルのストレージクライアントの挙動は変えない"
+  ],
+  "constraints": [
+    "既存テストの削除・skip・期待値緩和をしない",
+    ".env と deploy/compose は変更しない",
+    "手元 main 作業ツリーの未コミット変更は含めない（origin/main から作った worktree で今回の2ファイルだけをコミットする）",
+    "本番 meeting-api へは 2026-12-17 00:29 JST に vexaai/meeting-api:gcs-upload-chunks-20261217 として反映済み"
+  ],
+  "sources": [
+    "2026-12-16のユーザー依頼: 議事録のmp3をダウンロードしているんだけど、できないのよ。原因調べて（対象は会議157）",
+    "2026-12-16のユーザー指示: A＋Cでよろしく（A=保存を小分けにする、C=直リンクの合鍵を期限前に取り直す）",
+    "2026-12-17のユーザー指示: コミットして本番へプッシュよろ"
+  ],
+  "review_required": true,
+  "review_decision": "最新mainの最終ゲートが services/meeting-api の変更に独立レビューを要求するため、対象コミット全体を新しいコンテキストで検証する",
+  "review_paths": [
+    "services/meeting-api/meeting_api/storage.py",
+    "services/meeting-api/tests/test_gcs_storage.py",
+    ".hw/tasks/gcs-chunked-upload-20261217.json"
+  ]
+}
