@@ -31,17 +31,18 @@ class _FakeBlob:
         data = self._store.get((self._bucket, self.name))
         return len(data) if data is not None else None
 
-    def _record_upload(self, method, timeout):
+    def _record_upload(self, method, timeout, retry):
         self._counters["uploads"].append(
             {"method": method, "name": self.name, "chunk_size": self.chunk_size, "timeout": timeout}
         )
+        self._counters["upload_retries"].append(retry)
 
-    def upload_from_string(self, data, content_type=None, timeout=60):
-        self._record_upload("upload_from_string", timeout)
+    def upload_from_string(self, data, content_type=None, timeout=60, retry=None):
+        self._record_upload("upload_from_string", timeout, retry)
         self._store[(self._bucket, self.name)] = bytes(data)
 
-    def upload_from_filename(self, src, content_type=None, timeout=60):
-        self._record_upload("upload_from_filename", timeout)
+    def upload_from_filename(self, src, content_type=None, timeout=60, retry=None):
+        self._record_upload("upload_from_filename", timeout, retry)
         with open(src, "rb") as fh:
             self._store[(self._bucket, self.name)] = fh.read()
 
@@ -92,6 +93,7 @@ class FakeGCSClient:
             "download_as_bytes": 0,
             "get_blob": 0,
             "uploads": [],
+            "upload_retries": [],
             "signed_url_tokens": [],
         }
 
@@ -196,6 +198,35 @@ def test_uploads_send_8mib_chunks_with_a_per_request_timeout(monkeypatch, tmp_pa
         {"method": "upload_from_filename", "name": "a.mp3", "chunk_size": 8 * 1024 * 1024, "timeout": 120.0},
         {"method": "upload_from_string", "name": "b.wav", "chunk_size": 8 * 1024 * 1024, "timeout": 120.0},
     ]
+
+
+@pytest.mark.parametrize("timeout_raw", [None, "300"])
+def test_upload_retry_budget_leaves_room_to_resend_a_timed_out_request(
+    monkeypatch, tmp_path, timeout_raw
+):
+    # The SDK's default retry budget is 120 s per request. With a 120 s
+    # request timeout, one stalled request used all of it and the whole
+    # upload failed without a resend. The budget must outlast the timeout,
+    # while keeping the SDK's own decision about which errors to retry.
+    gcs_retry = pytest.importorskip("google.cloud.storage.retry")
+    _clear_upload_env(monkeypatch)
+    if timeout_raw is not None:
+        monkeypatch.setenv("GCS_UPLOAD_TIMEOUT_SECONDS", timeout_raw)
+    fake = FakeGCSClient()
+    client = GCSStorageClient(bucket="test-bucket", client=fake)
+    src = tmp_path / "audio.mp3"
+    src.write_bytes(b"mp3")
+
+    client.upload_file_path("a.mp3", str(src))
+    client.upload_file("b.wav", b"wav")
+
+    timeout = client.upload_timeout_seconds
+    for retry in fake.counters["upload_retries"]:
+        assert retry is not None
+        assert retry.timeout == timeout * storage_mod.GCS_UPLOAD_RETRY_BUDGET_TIMEOUTS
+        assert retry.timeout >= 2 * timeout
+        assert retry._predicate is gcs_retry.DEFAULT_RETRY._predicate
+    assert len(fake.counters["upload_retries"]) == 2
 
 
 def test_upload_tuning_env_overrides_are_rounded_to_sdk_rules(monkeypatch):

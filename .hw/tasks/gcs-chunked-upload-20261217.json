@@ -8,12 +8,14 @@
     "google-cloud-storage 3.12.1（本番イメージ）は8MiBを超えるとresumable uploadになり、chunk_size未指定だと100MiBを1リクエストで送る。timeoutの既定は60秒で、各チャンクのリクエストに渡される",
     "本番ホストの上りは2026-12-16深夜の実測で約0.4MB/s、下りは約7.7MB/s",
     "署名URLは認証情報が authorized_user で、最初に取得したトークンを使い回していたため、約1時間後から signBlob が401になっていた。新しく取得したトークンでは署名でき、署名URLから206で読めた",
-    "同じ upload_file_path は会議後の WebM master 保存、video_mux の出力保存でも使う。upload_file は WAV master とBotの録音断片（数KB）の保存で使う"
+    "同じ upload_file_path は会議後の WebM master 保存、video_mux の出力保存でも使う。upload_file は WAV master とBotの録音断片（数KB）の保存で使う",
+    "独立レビュー1周目で、SDK既定の再試行（DEFAULT_RETRY、1リクエストあたり合計120秒）と timeout 120秒が同じため、1回止まったリクエストが再送されずに保存全体が失敗することが再現された"
   ],
   "purpose": "長い会議のMP3ダウンロードと会議後の録音保存を、本番の細い上り回線（夜は約0.4MB/s）でも失敗させない。録音の署名URLが1時間を過ぎて使えなくなり、再生やダウンロードが本番ホストの細い上りを経由する状態もなくす",
   "acceptance": [
     "GCSへ8MiBを超えるファイルを保存するとき、upload_file と upload_file_path の両方で chunk_size を8MiB、1リクエストのtimeoutを120秒にして送る",
     "8MiB以下のファイルは従来どおり1回のマルチパート送信になる（SDKの分岐を変えない）",
+    "1リクエストがtimeoutまで止まっても再送できるよう、再試行の合計期限をtimeoutより長くする（SDK既定と同じ再試行条件のまま、timeoutの4倍）",
     "GCS_UPLOAD_CHUNK_BYTES / GCS_UPLOAD_TIMEOUT_SECONDS で値を変えられる。チャンクは256KiBの倍数に切り下げ、不正値は既定値に戻して警告を出す",
     "署名URL用の認証情報は、トークンが無効または期限切れ間近（google-auth の valid が False）のときだけ取り直す。ADCの読み込みは1回にする",
     "トークンの取り直しに失敗したら従来どおり None を返して /raw へフォールバックし、次の呼び出しで再試行する",

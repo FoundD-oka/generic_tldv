@@ -297,6 +297,10 @@ GCS_UPLOAD_CHUNK_BYTES_DEFAULT = 8 * 1024 * 1024
 GCS_UPLOAD_TIMEOUT_SECONDS_DEFAULT = 120.0
 # The SDK rejects chunk sizes that are not a multiple of 256 KiB.
 GCS_CHUNK_SIZE_MULTIPLE = 256 * 1024
+# The SDK's default upload retry gives each request a 120 s total budget. With
+# a 120 s per-request timeout, one stalled request would spend all of it and
+# never be resent, so allow this many timeouts' worth of retrying instead.
+GCS_UPLOAD_RETRY_BUDGET_TIMEOUTS = 4
 
 
 def _gcs_upload_chunk_bytes() -> int:
@@ -331,6 +335,14 @@ def _gcs_upload_timeout_seconds() -> float:
         )
         return GCS_UPLOAD_TIMEOUT_SECONDS_DEFAULT
     return value
+
+
+def _gcs_upload_retry(timeout_seconds: float):
+    """The SDK's default upload retry (same predicate), with a total budget
+    that leaves room to resend a request after it times out."""
+    from google.cloud.storage.retry import DEFAULT_RETRY
+
+    return DEFAULT_RETRY.with_timeout(timeout_seconds * GCS_UPLOAD_RETRY_BUDGET_TIMEOUTS)
 
 
 class GCSStorageClient(StorageClient):
@@ -398,7 +410,10 @@ class GCSStorageClient(StorageClient):
     def upload_file(self, path: str, data: bytes, content_type: str = "application/octet-stream") -> str:
         blob = self._upload_blob(path)
         blob.upload_from_string(
-            data, content_type=content_type, timeout=self.upload_timeout_seconds
+            data,
+            content_type=content_type,
+            timeout=self.upload_timeout_seconds,
+            retry=_gcs_upload_retry(self.upload_timeout_seconds),
         )
         logger.info(f"Uploaded {len(data)} bytes to gs://{self.bucket_name}/{path}")
         return path
@@ -408,7 +423,10 @@ class GCSStorageClient(StorageClient):
         so memory stays bounded and each request fits the timeout."""
         blob = self._upload_blob(key)
         blob.upload_from_filename(
-            src_file_path, content_type=content_type, timeout=self.upload_timeout_seconds
+            src_file_path,
+            content_type=content_type,
+            timeout=self.upload_timeout_seconds,
+            retry=_gcs_upload_retry(self.upload_timeout_seconds),
         )
         size = os.path.getsize(src_file_path)
         logger.info(f"Uploaded {size} bytes to gs://{self.bucket_name}/{key} (streamed from {src_file_path})")
