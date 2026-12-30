@@ -3,6 +3,7 @@ import { chromium } from 'playwright';
 import type { Browser, Page } from 'playwright';
 import { startGoogleRecording } from '../platforms/googlemeet/recording';
 import { getParticipantRoster } from './participant-roster';
+import { keepSpeakerEvent, readSpeakerEvents } from './speaker-event-store';
 import type { BotConfig } from '../types';
 
 let passed = 0;
@@ -76,6 +77,9 @@ async function main(): Promise<void> {
       <div id="migrating" data-participant-id="migrating" class="speaking">
         <span class="notranslate">Migrating Person</span>
       </div>
+      <div id="bot-self-tile" data-participant-id="bot-self-tile" class="speaking">
+        <button aria-label="背景とエフェクト"></button>
+      </div>
     </div>
   `);
   await page.evaluate(() => {
@@ -102,6 +106,11 @@ async function main(): Promise<void> {
     meeting_id: 1,
     recordingEnabled: false,
   };
+
+  // Left over from an earlier recording, on both sides.
+  const staleEvent = { event_type: 'SPEAKER_START', participant_name: 'Earlier Meeting', participant_id: 'x', relative_timestamp_ms: 1 };
+  keepSpeakerEvent(staleEvent);
+  await page.evaluate((event) => { (window as any).__vexaSpeakerEvents = [event]; }, staleEvent);
 
   const recordingRun = startGoogleRecording(page, botConfig);
   const names = await waitForRosterNames(['Migrating Person', 'Silent Person']);
@@ -173,7 +182,49 @@ async function main(): Promise<void> {
     ['SPEAKER_START'],
   );
 
+  // The call ends first: Meet replaces the page before the bot reads the events.
+  const readPageEvents = () => page.evaluate(() => (window as any).__vexaSpeakerEvents || []);
+  // A failing hand-over must not disturb detection. The event still arrives here,
+  // so that the comparison after the navigation covers every event.
+  const pageErrors: string[] = [];
+  page.on('pageerror', (error) => pageErrors.push(error.message));
+  for (const failure of ['throw', 'reject']) {
+    const eventsBefore = (await readPageEvents()).length;
+    await page.evaluate((mode) => {
+      const state = window as any;
+      state.__realKeep = state.__realKeep || state.__vexaKeepSpeakerEvent;
+      state.__vexaKeepSpeakerEvent = (event: unknown) => {
+        state.__realKeep(event);
+        if (mode === 'throw') throw new Error('hand-over failed');
+        return Promise.reject(new Error('hand-over failed'));
+      };
+      document.getElementById('bot-self-tile')?.classList.remove('speaking');
+    }, failure);
+    await page.waitForTimeout(700);
+    await page.evaluate(() => document.getElementById('bot-self-tile')?.classList.add('speaking'));
+    await page.waitForTimeout(700);
+    const types = (await readPageEvents()).slice(eventsBefore).map((event: any) => event.event_type);
+    expect(
+      `detection keeps working when the hand-over fails (${failure})`,
+      [types.includes('SPEAKER_END'), types.includes('SPEAKER_START')],
+      [true, true],
+    );
+  }
+  expect('a failing hand-over raises no page error', pageErrors, []);
+
+  const eventsBeforeUnload = await readPageEvents();
+  expect('speaker events exist before the page goes away', eventsBeforeUnload.length > 0, true);
+  expect(
+    'an earlier recording is not mixed in',
+    eventsBeforeUnload.filter((event: any) => event.participant_name === 'Earlier Meeting'),
+    [],
+  );
+  await page.goto('data:text/html,<title>Google Meet home</title>');
+  expect('the page loses its speaker events when it navigates', (await readPageEvents()).length, 0);
+  expect('speaker events survive the page navigating away', await readSpeakerEvents(page), eventsBeforeUnload);
+
   await closeRecording(page, browser, recordingRun);
+  expect('speaker events survive the page being closed', await readSpeakerEvents(page), eventsBeforeUnload);
   console.log(`\n${passed} passed, ${failed} failed`);
   if (failed > 0) process.exit(1);
 }

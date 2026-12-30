@@ -7,6 +7,7 @@ import {
   observeParticipantRoster,
   type ParticipantRosterEntry,
 } from "./services/participant-roster";
+import { readSpeakerEvents } from "./services/speaker-event-store";
 import { chromium } from "playwright-extra";
 import { handleGoogleMeet, leaveGoogleMeet } from "./platforms/googlemeet";
 import { handleMicrosoftTeams, leaveMicrosoftTeams } from "./platforms/msteams";
@@ -936,9 +937,8 @@ async function performGracefulLeave(
     if (currentPlatform === "zoom") {
       speakerEvents = getZoomSpeakerEvents();
       log(`[Speaker Events] Read ${speakerEvents.length} speaker events from Zoom module`);
-    } else if (page && !page.isClosed()) {
-      speakerEvents = await page.evaluate(() => (window as any).__vexaSpeakerEvents || []);
-      log(`[Speaker Events] Read ${speakerEvents.length} speaker events from browser context`);
+    } else {
+      speakerEvents = await readSpeakerEvents(page);
     }
   } catch (e: any) {
     log(`[Speaker Events] Failed to read: ${e?.message}`);

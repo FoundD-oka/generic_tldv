@@ -1,0 +1,66 @@
+{
+  "schema": 1,
+  "id": "speaker-events-survive-page-20261226",
+  "status": "deployed",
+  "request": "会議側が先に終わっても、話者の記録（だれがいつ話したか）が残るように録音Botを直す",
+  "original_request": "Botを直して",
+  "purpose": "議事録とアクションカードで、担当者の名前が全部空欄になる会議をなくす",
+  "confirmed": [
+    "Bot は話者の記録を Meet のページ内の window.__vexaSpeakerEvents だけに貯め、退出時に1回だけ読む",
+    "会議側が先に終わると、参加者の枠が消えて約60秒後に Meet が /home へ移り、記録が読む前に消える",
+    "bot_logs が残る73会議のうち、読む前にページが消えた9件は記録がすべて0件、ページが残った62件はすべて記録あり。残る2件は別の原因（タブの異常終了、追い出し）",
+    "手元の Bot のソースは、本番イメージ local-arm64 の実行ファイルと一致する（差はテスト4本の有無とテスト3本の中身だけ）"
+  ],
+  "acceptance": [
+    "Meet のページが別の画面へ移っても、それまでの話者の記録が、中身も順番もそのまま meeting-api への終了報告に入る",
+    "ページが最後まで残る会議では、これまでと同じ記録が送られる",
+    "Bot への受け渡しに失敗しても、話者の検知と録音は止まらない",
+    "次の録音に前の録音の記録が混ざらない"
+  ],
+  "deliverable": [
+    "services/vexa-bot/core/src/services/speaker-event-store.ts と、そのテスト",
+    "ページが移っても記録が残ることを実ブラウザーで確かめる回帰テスト（googlemeet-roster-dom.test.ts に追加）"
+  ],
+  "constraints": [
+    "既存テストの削除・skip・期待値緩和をしない",
+    ".env と deploy/compose は変更しない",
+    "commit/push はユーザーの指示があるまでしない",
+    "本番反映（local-arm64 の付け替え）は、テスト部屋で確かめたあと、もう一度ユーザーに聞いてから"
+  ],
+  "known_limits": [
+    "過去の会議の名前は戻らない",
+    "Meet の終了画面を日本語で検知する件と、Teams の同じ構造は対象外",
+    "名前が付くのは Meet の表示名まで。1台の端末を複数人で使う会議では、端末の名前になる",
+    "ページが先に移った会議では、録音の最後のかたまりを取り出せない（修正前からの動き。会議195でも pipeline.stop() が失敗）"
+  ],
+  "review_required": true,
+  "review_paths": [
+    "services/vexa-bot/core/src/index.ts",
+    "services/vexa-bot/core/src/platforms/googlemeet/recording.ts",
+    "services/vexa-bot/core/src/services/speaker-event-store.ts",
+    "services/vexa-bot/core/src/services/speaker-event-store.test.ts",
+    "services/vexa-bot/core/src/services/googlemeet-roster-dom.test.ts",
+    "services/vexa-bot/core/package.json"
+  ],
+  "evidence": {
+    "tests": "2026-12-26、本番イメージの中で npm test 全体が合格（exit 0、ネットワークあり）。直した6か所を1つずつ元に戻すと、どれも追加テストが失敗することを確認",
+    "test_room": "2026-12-26、テスト部屋（無人）。候補イメージ vexaai/vexa-bot:speaker-events-20261226 の Bot で、本物の Meet の画面の自分の枠に発話中のクラスを付けて記録を作った。会議195: ページを /home へ移すと画面側は0件、Bot の控え12件が DB へ同じ順番で届いた。会議196: 通常の退出で8件が画面側から届いた。人が話している会議での確認はまだ。レビュー後に作り直した候補（イメージID 4025ef013712）でも会議197で確認: ページを /home へ移すと画面側0件、Bot の控え8件が DB へ届いた",
+    "note": "会議194は起動スクリプトの初期化漏れで Bot が起動せず failed。本番の設定とタグは変えていない"
+  },
+  "rollback": [
+    "docker tag vexaai/vexa-bot:rollback-before-speaker-events-20261226 vexaai/vexa-bot:local-arm64（中身は long-meeting-24h-20261223 と同じ）"
+  ],
+  "review": "独立レビュー1回目 pass（2026-12-26）。指摘: 修正本体を守るテストがない、受け渡しの同期例外、同じページで2回録音したときの混入。3件とも修正。終了報告が failed のとき meeting-api が話者の記録を保存しない件は既存の動きで、別タスク。2回目（修正差分）も pass。残った指摘（index.ts の文字列検査が弱い）はテストだけを直し、3つの変異で失敗することを確認",
+  "sources": [
+    "2026-12-26 ユーザー: （特定の顧客の会議）だけ話者の記録が0件になる原因も調べて",
+    "2026-12-26 ユーザー: Botを直して（提示した案は、話者の記録をページの外にもその都度保存する。テスト部屋で確かめ、本番に入れる前にもう一度聞く）"
+  ],
+  "remaining": [
+    "反映後、会議側が先に終わった実会議で話者の記録が残ることを確認（2026-12-28〜30 の実会議11件では、どれも画面側の記録が最後まで残り、控えを使う場面がまだ来ていない）",
+    "meeting-api は終了報告が failed のとき話者の記録を保存しない（callbacks.py）。別タスク"
+  ],
+  "decisions": [
+    "2026-12-26 ユーザー: 本番に入れる"
+  ],
+  "deployed": "2026-12-26 13:30:09 JST、vexaai/vexa-bot:local-arm64 を speaker-events-20261226（4025ef013712）へ付け替え。meeting-api と calendar-service は変更なし、.env と deploy/compose も変更なし。反映後、本番の meeting-api から通常の依頼でテスト部屋に入れた会議198で、ページを /home へ移しても話者の記録8件が DB へ届いた"
+}
