@@ -117,6 +117,26 @@ def test_review_and_existing_kabosu_verifiers_are_required(tmp_path):
     assert pair[0][pair[0].index('--transcript')+1]==str(transcript)
 
 
+def test_result_tells_whether_the_action_cards_were_made(tmp_path):
+    manifest,transcript,directory=artifacts(tmp_path)
+    with patch.object(bridge.subprocess,'run',return_value=SimpleNamespace(returncode=0)):
+        assert bridge.verify_result(manifest,transcript,'123',directory)['action_cards'] is False
+        structured=Path(manifest['structured_path']);structured.write_text('{"action_cards":{}}')
+        review=Path(manifest['review_path'])
+        bridge.save_json(review,{**json.loads(review.read_text()),'structured_sha256':bridge.digest(structured.read_bytes())})
+        assert bridge.verify_result(manifest,transcript,'123',directory)['action_cards'] is True
+
+
+def test_kabosu_is_asked_to_make_the_cards_before_the_final_review(tmp_path):
+    sent=[]
+    async def channel(data):return {'channel_id':'123','fallback_reason':None}
+    def run(command,**kwargs):
+        sent.append(command[-1]);return SimpleNamespace(returncode=1)
+    with patch.object(bridge,'resolve_channel',channel),patch.object(bridge.subprocess,'run',run),pytest.raises(ValueError):
+        bridge.run_kabosu(request(),tmp_path)
+    assert sent[0].index('アクションカードに置き換える')<sent[0].index('integration-review.json')
+
+
 @pytest.mark.parametrize('invalid',['body_changed','wrong_source','wrong_channel','outside_path','no_review','verifier_failed'])
 def test_invalid_or_unreviewed_artifacts_are_rejected(tmp_path,invalid):
     manifest,transcript,directory=artifacts(tmp_path)

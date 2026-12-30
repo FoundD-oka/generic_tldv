@@ -103,6 +103,8 @@ def verify_result(manifest, transcript_path, channel_id, expected_dir):
             "channel_id": channel_id, "transcript_sha256": source_hash,
             "generation_id": generation["runId"], "review_sha256": digest(paths["review_path"].read_bytes()),
             "minutes_sha256": digest(paths["minutes_path"].read_bytes()),
+            # False: the action cards could not be made and the reviewed action table was delivered instead.
+            "action_cards": "action_cards" in json.loads(paths["structured_path"].read_text()),
             "project": (generation.get("projectContext") or {}).get("project")}
 
 
@@ -122,7 +124,8 @@ def run_kabosu(data, directory):
 既存CLIをカボスrepoで --input {transcript} --channel {channel} --reply-to {persist_key} --no-post として実行してください。生成方式とモデルはカボスの設定に従い、設定を変更しないでください。
 この連携では投稿は呼び出し元が行います。Discordや外部への投稿はせず、検品済み成果物だけを返してください。内容のAI検品は既存スキルに従い、アクション網羅性・決定/担当/期限の強度を確認してください。
 文字起こしの話者名は自動推定です。schema 1.4 の根拠行（evidence_lines）と引用は {transcript} の行番号・発言と照合し、担当の根拠（owner_basis）とカボスの所感もスキルの1.4検品に従って確認してください。整合性検証の verify-minutes-pair.py には --transcript {transcript} を付けてください。
-検品後、{artifacts}/integration-review.json に {{"status":"passed","minutes_sha256":"...","structured_sha256":"...","checks":[実施した内容検品と補正の記録]}} を保存してください。ハッシュは最終ファイル全バイトのSHA256です。内容未検品をpassedとしないでください。
+検品と補正が終わったら、スキルの「アクションカードに置き換える」の手順を1回実行してください（--transcript は {transcript}、--context は {artifacts}/project-context.json）。statusがkept_previousなら、検品済みの議事録をそのまま使ってください。
+その後の最終ファイルについて、{artifacts}/integration-review.json に {{"status":"passed","minutes_sha256":"...","structured_sha256":"...","checks":[実施した内容検品と補正の記録]}} を保存してください。ハッシュは最終ファイル全バイトのSHA256です。内容未検品をpassedとしないでください。
 最後に {result_path} へ {{"status":"succeeded","minutes_path":"絶対パス","structured_path":"絶対パス","generation_path":"絶対パス","review_path":"上記integration-review.jsonの絶対パス","channel_id":"{channel}","transcript_sha256":"{digest(transcript.read_bytes())}"}} を保存してください。成果物は {artifacts} の下に置き、最終返信はresult.jsonのパスだけにしてください。失敗時は成功マニフェストを作らず終了してください。'''
     with (directory / "hermes.log").open("w") as log:
         # Invoke the actual Kabosu agent and skill, including its review workflow.

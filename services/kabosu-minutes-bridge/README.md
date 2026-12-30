@@ -8,6 +8,7 @@
 - `GET /jobs/<id>`: queued / running / succeeded / failed / unknown。成功結果には本文、生成・検品証跡、案件チャンネルIDを返す。
 - 両APIは`KABOSU_DRIVE_EXPORT_WEBHOOK_SECRET`をBearer認証に使用する。秘密をURL・ログへ出さない。
 - `GET /health`: 非機密の稼働確認。
+- 検品の後に、カボスのスキルの手順でアクション一覧をアクションカード（schema 1.5）に置き換える。作れなかったときは検品済みの一覧のまま返し、結果の`action_cards`がfalseになる。
 - カボスには投稿させず、会議アプリの既存Drive保存・Discord通知で2リンクを送る。
 - モデルやカボスの設定は変更しない。既存の生成方式structuredを検証する。
 - 失敗・再起動時に結果不明のジョブを自動で再実行しない。成果物とログを照合してから運用者が復旧する。
