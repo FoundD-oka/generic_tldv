@@ -21,14 +21,14 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.mark.asyncio
-async def test_real_postgres_advisory_lock_enforces_200_term_cap():
+async def test_real_postgres_advisory_lock_enforces_600_term_cap():
     async with async_session_local() as db:
         await db.execute(delete(TranscriptionDictionaryTerm).where(TranscriptionDictionaryTerm.user_id == 777))
         db.add_all([
             TranscriptionDictionaryTerm(
                 user_id=777, term=f"term-{i}", normalized_term=f"term-{i}", enabled=True,
             )
-            for i in range(199)
+            for i in range(599)
         ])
         await db.commit()
 
@@ -50,4 +50,4 @@ async def test_real_postgres_advisory_lock_enforces_200_term_cap():
         count = (await db.execute(select(func.count(TranscriptionDictionaryTerm.id)).where(
             TranscriptionDictionaryTerm.user_id == 777
         ))).scalar_one()
-        assert count == 200
+        assert count == 600
