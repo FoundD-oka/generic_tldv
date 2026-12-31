@@ -336,7 +336,8 @@ export async function startTeamsRecording(page: Page, botConfig: BotConfig): Pro
 
               updateState(participantId: string, detectionResult: { isSpeaking: boolean; hasSignal: boolean }): boolean {
                 const current = this.state.get(participantId);
-                const now = Date.now();
+                // Not Date.now(): a clock stepped back would hold every change back for seconds.
+                const now = performance.now();
                 if (!detectionResult.hasSignal) {
                   if (current?.hasSignal) {
                     this.state.set(participantId, { state: 'unknown', hasSignal: false, lastChangeTime: now, lastEventTime: current.lastEventTime });
@@ -407,7 +408,8 @@ export async function startTeamsRecording(page: Page, botConfig: BotConfig): Pro
 
             // Event emission helper
             function sendTeamsSpeakerEvent(eventType: string, identity: ParticipantIdentity) {
-              const eventAbsoluteTimeMs = Date.now();
+              // Same clock as the session start; Date.now() can be stepped mid-meeting.
+              const eventAbsoluteTimeMs = Math.round(performance.timeOrigin + performance.now());
               const sessionStartTime = audioService?.getSessionAudioStartTime?.() ?? null;
 
               if (sessionStartTime === null) {

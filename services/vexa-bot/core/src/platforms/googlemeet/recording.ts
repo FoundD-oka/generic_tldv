@@ -544,7 +544,8 @@ export async function startGoogleRecording(page: Page, botConfig: BotConfig): Pr
               if (sessionStartTime === null) {
                 return;
               }
-              const relativeTimestampMs = Date.now() - sessionStartTime;
+              // Same clock as the session start; Date.now() can be stepped mid-meeting.
+              const relativeTimestampMs = Math.round(performance.timeOrigin + performance.now()) - sessionStartTime;
               const participantId = getGoogleParticipantId(participantElement);
               const participantName = getGoogleParticipantName(participantElement);
               // Accumulate for persistence (direct bot accumulation)

@@ -235,9 +235,12 @@ export class BrowserAudioService {
     }
 
     this.processor.recorder.onaudioprocess = async (event: any) => {
-      // Set session start time on first audio chunk
+      // Set session start time on first audio chunk. Speaker events are measured
+      // from here, so this must be a clock that is never stepped: the Docker VM
+      // moves its wall clock (Date.now) by 2-4 s, even during a meeting, and the
+      // recorded audio does not follow.
       if (this.processor!.sessionAudioStartTimeMs === null) {
-        this.processor!.sessionAudioStartTimeMs = Date.now();
+        this.processor!.sessionAudioStartTimeMs = Math.round(performance.timeOrigin + performance.now());
         (window as any).logBot(`[Audio] Session audio start time set: ${this.processor!.sessionAudioStartTimeMs}`);
       }
 

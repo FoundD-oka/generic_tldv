@@ -1,0 +1,72 @@
+{
+  "schema": 1,
+  "id": "speaker-clock-20270101",
+  "status": "deployed",
+  "request": "録音Botが話者の時刻を付けるときの時計を、途中で飛ばないものに直す",
+  "original_request": "直して",
+  "purpose": "会議中にサーバーの時計が合わせ直されても、議事録の発言に正しい人の名前が付くようにする",
+  "confirmed": [
+    "Docker の時計は約2秒（まれに4秒）戻り、30分〜数時間後に進む。2026-12-13〜2027-01-01 に58回、同じ期間の48会議のうち5会議と重なった（別サービスのヘルスチェックの間隔で確認）",
+    "録音の音声の時刻はこの飛びに付いていかない。話者の記録だけが、飛んだ量と同じだけずれる（会議154・189・202で、飛んだ時刻とずれの始まりが一致）",
+    "Bot は話者の時刻を Date.now() の引き算で作っている。Meet と Teams が同じ作り",
+    "Teams は時計が戻ると、状態の変化を200ms未満と見なして記録を数秒止める"
+  ],
+  "acceptance": [
+    "録音中に時計が2秒戻っても4秒進んでも、話者の時刻は音声の経過時間とずれない（Meet・Teams）",
+    "ページを開いてから録音が始まるまでに時計が飛んでいても、ずれない",
+    "話者の時刻は、これまでと同じ整数のミリ秒で届く",
+    "時計が飛ばない会議では、これまでと同じ記録になる"
+  ],
+  "deliverable": [
+    "services/vexa-bot/core/src の browser.ts と、Meet・Teams の recording.ts の時刻の計算",
+    "本物の Chrome で時計を飛ばす回帰テスト speaker-clock.test.ts"
+  ],
+  "constraints": [
+    "既存テストの削除・skip・期待値緩和をしない",
+    ".env と deploy/compose は変更しない",
+    "commit/push は、時計の部分とそのテスト・この記録だけ",
+    "本番反映（local-arm64 の付け替え）は、テスト部屋で確かめたあと、もう一度ユーザーに聞いてから"
+  ],
+  "known_limits": [
+    "過去の会議の話者名は変わらない",
+    "時計がなぜ飛ぶかの大元（Mac と Docker の時刻合わせ）は未確認で、対象外",
+    "参加者ごとの音声（lane）の開始位置と、会議中の文字起こしの時刻は Date.now() のまま。会議後の文字起こしに Gemini を使っている間は、lane は話者名に使われない。Gemini 以外に変えると、lane の開始位置が時計の飛びの分だけずれる",
+    "Zoom は別の作りで対象外",
+    "Teams の会議中の音声バッファも Date.now() で古さを判定している。時計が進んだ直後に話し始めが欠ける可能性がある（コードを読んだだけで未再現）"
+  ],
+  "review_required": true,
+  "review_paths": [
+    "services/vexa-bot/core/src/utils/browser.ts",
+    "services/vexa-bot/core/src/platforms/googlemeet/recording.ts",
+    "services/vexa-bot/core/src/platforms/msteams/recording.ts",
+    "services/vexa-bot/core/src/services/speaker-clock.test.ts",
+    "services/vexa-bot/core/package.json"
+  ],
+  "sources": [
+    "2027-01-01 ユーザー: 今の作業が終わってから「話者の記録が音声より遅れてる」を調べて",
+    "2027-01-01 ユーザー: 直して（提示した案は、話者の時刻を途中で飛ばない時計で付ける。テスト部屋で確かめ、本番に入れる前にもう一度聞く）"
+  ],
+  "evidence": {
+    "tests": "2027-01-01、本番の Bot イメージの中で npm test 全体が合格（exit 0）。speaker-clock.test.ts は18項目が合格。直す前のコードでは失敗し、直した4か所を1つずつ戻しても失敗することを確認（整数への丸めも同じ）",
+    "diff": "本番イメージの実行ファイルと、手元のソースから作った実行ファイルの差は、今回の時計の行だけ（テストと型定義を除く）",
+    "test_room": "2027-01-01 01:04 JST、テスト部屋（無人）の会議212。候補イメージ vexaai/vexa-bot:speaker-clock-20270101（e8e0fb6f237c）の Bot で、本物の Meet の画面の Date.now を2秒戻し、4秒進めた。自分の枠に発話中のクラスを付けて作った記録12件は、本当の経過時間との差が 0.5秒以内で、同じ値が DB に届いた。人が話している会議と、本物の時計の飛びでの確認はまだ",
+    "real_jumps": "2027-01-01 00:59〜07:38 JST、本番と同じ Chrome を使い捨てコンテナで動かして測定。本物の時計の飛びが3回（01:40 に -2.06秒、02:12 に +2.06秒、07:05 に -4.03秒）あり、Date.now() だけが飛んで、performance.now() と音声の時計（AudioContext）の差は5ミリ秒以内のまま。録音中の Bot での実例ではない",
+    "production": "2027-01-01 07:39 JST に local-arm64 を付け替え。本番の POST /bots からテスト部屋に入れた会議214（無人）で、画面の時計を -2秒 / +4秒 動かしても、記録12件は本当の経過時間との差が 0.5秒以内で、同じ値が整数で DB に届いた。会議213は時計を動かす前に退出させたので証拠に使わない",
+    "pr_version": "2027-01-01、PR #89 に載せる版（main の変更を含む）でも npm test 全体が合格（exit 0）。時計の修正だけを戻すと speaker-clock.test.ts の6項目が失敗"
+  },
+  "rollback": [
+    "docker tag vexaai/vexa-bot:rollback-before-speaker-clock-20270101 vexaai/vexa-bot:local-arm64（会議中の Bot がいないときに）"
+  ],
+  "review": "独立レビュー1回目 pass（2027-01-01）。重大・コードの要修正なし。commit するときは recording.ts と package.json に別作業の未コミット変更が混ざっているので、時計の部分だけを選ぶ。提案（lane、Teams の音声バッファ、テストの代役）は対象外として known_limits に記録。実際の Meet で performance.now が書き換えられていないことはテスト部屋で確認済み",
+  "remaining": [
+    "人が話している会議での確認（最初は2027-01-05の会議）"
+  ],
+  "decisions": [
+    "2027-01-01 ユーザー: 本番に入れる",
+    "2027-01-01 ユーザー: コミットして足す（録音カボスのPR #89 へ、時計の部分だけ）"
+  ],
+  "deployed": {
+    "at": "2027-01-01T07:39+09:00",
+    "image": "vexaai/vexa-bot:local-arm64 = speaker-clock-20270101（e8e0fb6f237c）"
+  }
+}
