@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Copy to ~/Library/LaunchAgents/ai.kabosu.haas-transcriber.plist, replace
+  __HOME__ / __REPO__, keep HAAS_API_TOKEN and HAAS_LIVE_TOKEN (in haas.env) out of the
+  repository, then:
+  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/ai.kabosu.haas-transcriber.plist
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>ai.kabosu.haas-transcriber</string>
+  <key>WorkingDirectory</key>
+  <string>__REPO__/services/haas-transcriber</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string>
+    <string>-c</string>
+    <string>set -a; . __HOME__/opt/haas/haas.env; set +a; exec .venv/bin/python -m uvicorn haas_transcriber.server:app --host 127.0.0.1 --port 8094</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/bin:/bin</string>
+    <key>HAAS_GGUF_BIN</key>
+    <string>__HOME__/opt/haas/Haas-ASR/build/haas-gguf</string>
+    <key>HAAS_GGUF_MODEL</key>
+    <string>__HOME__/opt/haas/models/haas-ja-v1.5-q8_0.gguf</string>
+    <!-- whisper-1 requests (the Bot, during the meeting): resident Haas decoder -->
+    <key>HAAS_CLIPD_BIN</key>
+    <string>__HOME__/opt/haas/clipd-build/haas-clipd</string>
+    <!-- dictionary for the live path, read at start (see README) -->
+    <key>HAAS_LIVE_WORDS_FILE</key>
+    <string>__HOME__/opt/haas/live-words.txt</string>
+    <!-- gemini-* requests: diarize here, then send the speech to the Gemini worker -->
+    <key>HAAS_UPSTREAM_URL</key>
+    <string>http://127.0.0.1:8092/v1/audio/transcriptions</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>__HOME__/opt/haas/haas-transcriber.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/opt/haas/haas-transcriber.log</string>
+</dict>
+</plist>
