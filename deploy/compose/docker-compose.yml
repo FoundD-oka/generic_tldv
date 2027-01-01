@@ -321,7 +321,7 @@ services:
     build:
       context: ../..
       dockerfile: services/meeting-api/Dockerfile
-    image: vexaai/meeting-api:${IMAGE_TAG}
+    image: ${MEETING_API_IMAGE:-vexaai/meeting-api:${IMAGE_TAG}}
     mem_limit: 1g
     expose:
       - "8080"
@@ -373,6 +373,12 @@ services:
       - CAPTURE_MODES=${CAPTURE_MODES:-audio}
       - RECORD_PARTICIPANT_LANES=${RECORD_PARTICIPANT_LANES:-false}
       - MAX_RECORDING_LANES=${MAX_RECORDING_LANES:-8}
+      # 録音カボス: Bot の仮想カメラに「録画中」の告知画像を映す。メモリを多く使うので
+      # 既定は OFF で、録画の告知は会議のチャットへ投稿する（2026-12-22〜）。
+      - BOT_CAMERA_ENABLED=${BOT_CAMERA_ENABLED:-false}
+      # 録音カボス: 手動参加の Bot も保存済み Google ログインで Meet に入る。
+      # スイッチは calendar-service の自動参加と共通（未設定なら false のまま）。
+      - BOT_MEET_AUTHENTICATED_DEFAULT=${KABOSU_MEET_AUTHENTICATED:-false}
       # Issue #25 BUG-016 — these bound the deferred lane-STT cost cap; were
       # previously read via os.getenv in final_transcription.py but never
       # wired into this service's environment, so operator .env values were
@@ -400,6 +406,7 @@ services:
       - KABOSU_GOOGLE_REFRESH_TOKEN=${KABOSU_GOOGLE_REFRESH_TOKEN:-}
       - KABOSU_DRIVE_FOLDER_ID=${KABOSU_DRIVE_FOLDER_ID:-}
       - KABOSU_DRIVE_EXPORT_ENABLED=${KABOSU_DRIVE_EXPORT_ENABLED:-true}
+      - KABOSU_POST_MEETING_PACKAGE_ENABLED=${KABOSU_POST_MEETING_PACKAGE_ENABLED:-false}
       # Empty = feature off (no domain permission, no completion hook).
       - KABOSU_DRIVE_SHARE_DOMAIN=${KABOSU_DRIVE_SHARE_DOMAIN:-}
       - KABOSU_DRIVE_EXPORT_WEBHOOK_URL=${KABOSU_DRIVE_EXPORT_WEBHOOK_URL:-}
@@ -567,8 +574,8 @@ services:
       - VEXA_ALLOW_DIRECT_LOGIN=${VEXA_ALLOW_DIRECT_LOGIN:-true}
       - MINIO_INTERNAL_ENDPOINT=${MINIO_INTERNAL_ENDPOINT:-http://minio:9000}
       - NEXT_PUBLIC_APP_URL=${NEXT_PUBLIC_APP_URL:-}
-      - DASHBOARD_BRAND_NAME=${DASHBOARD_BRAND_NAME:-カボス}
-      - DASHBOARD_BRAND_SHORT_NAME=${DASHBOARD_BRAND_SHORT_NAME:-カボス}
+      - DASHBOARD_BRAND_NAME=${DASHBOARD_BRAND_NAME:-録音カボス}
+      - DASHBOARD_BRAND_SHORT_NAME=${DASHBOARD_BRAND_SHORT_NAME:-録音カボス}
       - DASHBOARD_BRAND_SLUG=${DASHBOARD_BRAND_SLUG:-kabosu}
       - DASHBOARD_LOCALE=${DASHBOARD_LOCALE:-ja}
       - DEFAULT_BOT_NAME=${DEFAULT_BOT_NAME:-カボス}
@@ -619,8 +626,8 @@ services:
       - VEXA_ALLOW_DIRECT_LOGIN=${VEXA_ALLOW_DIRECT_LOGIN:-true}
       - MINIO_INTERNAL_ENDPOINT=${MINIO_INTERNAL_ENDPOINT:-http://minio:9000}
       - NEXT_PUBLIC_APP_URL=${KABOSU_NEXT_PUBLIC_APP_URL:-}
-      - DASHBOARD_BRAND_NAME=${KABOSU_DASHBOARD_BRAND_NAME:-カボス}
-      - DASHBOARD_BRAND_SHORT_NAME=${KABOSU_DASHBOARD_BRAND_SHORT_NAME:-カボス}
+      - DASHBOARD_BRAND_NAME=${KABOSU_DASHBOARD_BRAND_NAME:-録音カボス}
+      - DASHBOARD_BRAND_SHORT_NAME=${KABOSU_DASHBOARD_BRAND_SHORT_NAME:-録音カボス}
       - DASHBOARD_BRAND_SLUG=${KABOSU_DASHBOARD_BRAND_SLUG:-kabosu}
       - DASHBOARD_LOCALE=${KABOSU_DASHBOARD_LOCALE:-ja}
       - DASHBOARD_BRAND_LOGO_DARK=${KABOSU_DASHBOARD_LOGO_DARK:-/icons/kabosu.svg}
@@ -839,7 +846,7 @@ services:
     build:
       context: ../..
       dockerfile: services/calendar-service/Dockerfile
-    image: vexaai/calendar-service:${IMAGE_TAG}
+    image: ${CALENDAR_SERVICE_IMAGE:-vexaai/calendar-service:${IMAGE_TAG}}
     ports:
       - "${CALENDAR_SERVICE_PORT:-8050}:8050"
     environment:
@@ -866,6 +873,7 @@ services:
       - SYNC_INTERVAL_SECONDS=${CALENDAR_SYNC_INTERVAL:-300}
       - DEFAULT_LEAD_TIME_MINUTES=${CALENDAR_LEAD_TIME:-2}
       # Drive export 完了 → Discord 通知。すべて空なら通知は無効。
+      - KABOSU_POST_MEETING_PACKAGE_ENABLED=${KABOSU_POST_MEETING_PACKAGE_ENABLED:-false}
       - KABOSU_DRIVE_EXPORT_WEBHOOK_SECRET=${KABOSU_DRIVE_EXPORT_WEBHOOK_SECRET:-}
       - KABOSU_DISCORD_BOT_TOKEN=${KABOSU_DISCORD_BOT_TOKEN:-}
       - KABOSU_DISCORD_GUILD_ID=${KABOSU_DISCORD_GUILD_ID:-}
