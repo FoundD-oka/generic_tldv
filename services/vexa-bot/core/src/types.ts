@@ -1,3 +1,8 @@
+export type GoogleAuthFallback = {
+  reason: "google_sign_in_required" | "anonymous_lobby";
+  occurred_at: string;
+};
+
 export type BotConfig = {
   platform: "google_meet" | "zoom" | "teams",
   meetingUrl: string | null,
@@ -40,6 +45,8 @@ export type BotConfig = {
   // Independent capability flags
   videoReceiveEnabled?: boolean;  // Receive+decode video from participants (default: false)
   cameraEnabled?: boolean;        // Outgoing virtual camera/avatar (default: false)
+  joinChatNotice?: string;        // Posted once to the meeting chat after admission (Google Meet)
+  joinChatNoticeNotBefore?: string; // ISO 8601; hold the notice until then (default: post right after admission)
 
   // UI interaction mode: "humanized" uses OS-level XTEST input (xdotool/xclip),
   // "synthetic" uses Playwright CDP events (isTrusted=false). Defaults to
@@ -48,6 +55,8 @@ export type BotConfig = {
 
   // Authenticated meeting mode (uses persistent browser context with stored userdata)
   authenticated?: boolean;
+  // Runtime-only history; never supplied by an incoming bot request.
+  googleAuthFallback?: GoogleAuthFallback;
   userdataS3Path?: string;   // e.g. "users/123/browser-userdata"
   s3Endpoint?: string;
   s3Bucket?: string;

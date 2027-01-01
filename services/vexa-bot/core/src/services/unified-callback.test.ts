@@ -97,9 +97,59 @@ async function testParticipantRosterIsOptionalAndForwarded() {
   }
 }
 
+// After a day-long meeting the exit report holds ~24 MB of speaker events and
+// meeting-api was measured to answer after 5.5 s. A join report must still give up early.
+async function testExitReportWaitsLongerThanJoinReports() {
+  const limits: number[] = [];
+  const originalFetch = globalThis.fetch;
+  const originalSetTimeout = globalThis.setTimeout;
+  (globalThis as any).setTimeout = (callback: any, ms: number, ...rest: any[]) => {
+    limits.push(ms);
+    return originalSetTimeout(callback, ms, ...rest);
+  };
+  (globalThis as any).fetch = async () => ({ ok: true, json: async () => ({ status: 'processed' }) }) as Response;
+  const config = {
+    meetingApiCallbackUrl: 'http://meeting-api:8080/bots/internal/callback/exited',
+    connectionId: 'conn-123',
+    container_name: 'meeting-42',
+  };
+  try {
+    for (const status of ['joining', 'awaiting_admission', 'active', 'completed', 'failed'] as const) {
+      await callStatusChangeCallback(config, status);
+    }
+    expect('time limits per status', limits.join(), '5000,5000,5000,45000,45000');
+  } finally {
+    globalThis.fetch = originalFetch;
+    globalThis.setTimeout = originalSetTimeout;
+  }
+}
+
+// After a stop request meeting-api stores the report but keeps the status until the
+// container is gone. Repeating it would send ~24 MB three times.
+async function testDeferredExitReportIsNotRepeated() {
+  let calls = 0;
+  const originalFetch = globalThis.fetch;
+  (globalThis as any).fetch = async () => {
+    calls += 1;
+    return { ok: true, json: async () => ({ status: 'deferred' }) } as Response;
+  };
+  try {
+    await callStatusChangeCallback({
+      meetingApiCallbackUrl: 'http://meeting-api:8080/bots/internal/callback/exited',
+      connectionId: 'conn-123',
+      container_name: 'meeting-42',
+    }, 'completed');
+    expect('deferred exit report is sent once', calls, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
 async function main() {
   await testInternalSecretHeader();
   await testParticipantRosterIsOptionalAndForwarded();
+  await testExitReportWaitsLongerThanJoinReports();
+  await testDeferredExitReportIsNotRepeated();
   console.log(`\n${passed} passed, ${failed} failed`);
   if (failed > 0) {
     process.exit(1);

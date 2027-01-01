@@ -21,7 +21,7 @@ import { VideoRecordingService } from "./services/video-recording";
 import { sweepOrphanRecordings } from "./services/recording-sweep";
 import { TTSPlaybackService } from "./services/tts-playback";
 import { MicrophoneService } from "./services/microphone";
-import { MeetingChatService, ChatTranscriptConfig } from "./services/chat";
+import { MeetingChatService, ChatTranscriptConfig, joinNoticePostTime, waitUntil } from "./services/chat";
 import { ScreenContentService, getVirtualCameraInitScript, getVideoBlockInitScript } from "./services/screen-content";
 import { ScreenShareService } from "./services/screen-share"; // kept for Teams; unused for Google Meet camera-feed approach
 import { createClient, RedisClientType } from 'redis';
@@ -30,6 +30,7 @@ import { execSync } from 'child_process';
 import * as net from 'net';
 import { ensureBrowserDataDir, syncBrowserDataFromS3, syncBrowserDataToS3, cleanStaleLocks, BROWSER_DATA_DIR } from './s3-sync';
 import { persistCookies, restoreCookies } from './browser-cookie-store';
+import { shouldSaveGoogleBrowserProfile, withGoogleAuthFallback } from './platforms/googlemeet/auth-fallback';
 // HTTP imports removed - using unified callback service instead
 
 // Per-speaker transcription pipeline
@@ -441,6 +442,7 @@ async function tryAddTrackFallback(): Promise<void> {
 // Called by meetingFlow.ts after the bot is admitted to the meeting.
 // The chat panel can only be opened and observed when the bot is in the
 // actual meeting (not the waiting room / pre-join screen).
+let joinNoticeOutcome: string | null = null;
 export async function triggerPostAdmissionChat(): Promise<void> {
   if (!chatService) return;
   try {
@@ -449,6 +451,20 @@ export async function triggerPostAdmissionChat(): Promise<void> {
     log('[Chat] ✅ Post-admission chat observer started');
   } catch (err: any) {
     log(`[Chat] Post-admission observer failed (non-fatal): ${err.message}`);
+  }
+
+  // 録音カボス: tell participants once, in the meeting chat, that it is recorded.
+  const notice = currentBotConfig?.joinChatNotice?.trim();
+  if (notice) {
+    // In the English UI the observer opens the chat panel itself about one second
+    // after it starts. Let it settle so the two do not toggle the panel together.
+    const postAt = joinNoticePostTime(Date.now() + 3000, currentBotConfig?.joinChatNoticeNotBefore);
+    log(`[Chat] Recording notice will be posted at ${new Date(postAt).toISOString()}`);
+    joinNoticeOutcome = 'NOT posted, bot left before the posting time';
+    if (!(await waitUntil(postAt, hasStopSignalReceived))) return;
+    joinNoticeOutcome = 'interrupted, outcome unknown';
+    const result = await chatService?.postJoinNotice(notice, { shouldStop: hasStopSignalReceived });
+    joinNoticeOutcome = result?.detail ?? 'NOT posted, no chat service';
   }
 }
 // -------------------------------------------
@@ -913,7 +929,7 @@ async function performGracefulLeave(
   }
 
   // Sync browser data back to S3 for authenticated bots (preserves cookies/sessions)
-  if (currentBotConfig?.authenticated && currentBotConfig?.userdataS3Path) {
+  if (currentBotConfig && shouldSaveGoogleBrowserProfile(currentBotConfig)) {
     try {
       log("[Graceful Leave] Syncing browser data to S3 (authenticated bot)...");
       if (page && !page.isClosed()) {
@@ -944,6 +960,10 @@ async function performGracefulLeave(
     log(`[Speaker Events] Failed to read: ${e?.message}`);
   }
 
+  // Repeat the outcome here: bot_logs keeps only the last ~200 lines, so the
+  // line written at the start of a long meeting would not reach meetings.data.
+  if (joinNoticeOutcome) log(`[Chat] Recording notice outcome: ${joinNoticeOutcome}`);
+
   // v0.10.5.3 Pack T — fetch the final resource summary BEFORE we stop
   // the sampler. Pack O's ring buffer flush happens after — last log line
   // emitted is the cgroup summary, so it's included in bot_logs too.
@@ -972,12 +992,12 @@ async function performGracefulLeave(
     // Use unified callback for exit status
     const statusMapping = mapExitReasonToStatus(finalCallbackReason, finalCallbackExitCode);
 
-    const botConfig = {
+    const botConfig = withGoogleAuthFallback({
       meetingApiCallbackUrl,
       internalSecret: currentBotConfig?.internalSecret,
       connectionId: currentConnectionId,
       container_name: process.env.HOSTNAME || 'unknown'
-    };
+    }, currentBotConfig);
 
     try {
       await callStatusChangeCallback(

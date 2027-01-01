@@ -662,16 +662,16 @@
       "id": "RUNTIME_API_MEETING_PROFILE_MEMORY_2560MI",
       "tier": "static",
       "found": "2026-04-22",
-      "proves": "runtime-api meeting profile memory_limit is at least 2560Mi \u2014 prevents Teams bot SIGKILL exit 137 during graceful leave sequence (admission + ffmpeg mux + final-chunk upload spike above 1.5Gi)",
+      "proves": "runtime-api meeting profile memory_limit is 3584Mi (never below the 2560Mi that Teams needs; raised because a 101-minute Google Meet bot peaked at 2325MiB on 2026-12-29 with the camera off) \u2014 prevents Teams bot SIGKILL exit 137 during graceful leave sequence (admission + ffmpeg mux + final-chunk upload spike above 1.5Gi)",
       "symptom": "Teams bot exits 137 (OOM) 10-13s after admission; observed meeting-11 baseline died at 11s post-active; no audio captured, no transcript, recording loss",
       "file": "services/runtime-api/profiles.yaml",
-      "must_match": "memory_limit: \"2560Mi\""
+      "must_match": "memory_limit: \"3584Mi\""
     },
     {
       "id": "HELM_CHART_RUNTIME_API_MEMORY_2560MI",
       "tier": "static",
       "found": "2026-04-22",
-      "proves": "helm chart values.yaml sets runtime-api meeting profile memory_limit to 2560Mi, matching services/runtime-api/profiles.yaml \u2014 source-of-truth drift guard (edit one, forget the other = bug B recurrence)",
+      "proves": "helm chart values.yaml sets runtime-api meeting profile memory_limit to at least the 2560Mi that Teams needs (bug B). services/runtime-api/profiles.yaml, which compose uses, is higher since 2026-12-03 (3584Mi); the chart was not changed",
       "symptom": "Chart deployed with 1536Mi memory even though profiles.yaml bumped to 2560Mi; helm runtime-api OOMs Teams bot while compose/lite work fine",
       "file": "deploy/helm/charts/vexa/values.yaml",
       "must_match": "memory_limit: \"2560Mi\""

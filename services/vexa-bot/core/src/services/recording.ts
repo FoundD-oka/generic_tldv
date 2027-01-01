@@ -37,6 +37,7 @@ export class RecordingService {
   private channels: number;
   private isFinalized: boolean = false;
   private startTime: number = 0;
+  private uploadDeadline = Infinity; // finite once the bot is leaving
 
   constructor(
     private meetingId: number,
@@ -60,6 +61,15 @@ export class RecordingService {
     this.totalSamples = 0;
     this.isFinalized = false;
     this.startTime = Date.now();
+  }
+
+  /**
+   * The bot is leaving: everything still to be uploaded shares `graceMs`. Leaving the
+   * meeting and the exit report come after the uploads, and the container is killed
+   * 90 s after a stop request, so an unreachable meeting-api must not hold them up.
+   */
+  limitUploads(graceMs = 45_000): void {
+    this.uploadDeadline = Math.min(this.uploadDeadline, Date.now() + graceMs);
   }
 
   /**
@@ -287,10 +297,14 @@ export class RecordingService {
 
     const body = Buffer.concat(parts);
 
-    const maxRetries = 2;
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    for (let attempt = 0; ; attempt++) {
+      // Nothing else keeps a chunk, so outlast a meeting-api restart (~75 s of retries).
+      // A bot that is leaving cannot wait that long; see limitUploads().
+      const leaving = () => this.uploadDeadline !== Infinity;
       try {
-        await this._sendUpload(callbackUrl, token, boundary, body, uploadTimeoutMs);
+        const left = this.uploadDeadline - Date.now();
+        if (left <= 0) throw new Error('No time left to upload: the bot is leaving');
+        await this._sendUpload(callbackUrl, token, boundary, body, Math.min(uploadTimeoutMs, left));
         logJSON({
           level: "info",
           msg: "[Recording] Chunk uploaded",
@@ -302,7 +316,8 @@ export class RecordingService {
         });
         return;
       } catch (err: any) {
-        if (attempt === maxRetries) {
+        const maxRetries = isFinal || leaving() ? 2 : 9;
+        if (attempt >= maxRetries || Date.now() >= this.uploadDeadline) {
           // v0.10.5 Pack G.1 — chunk-loss diagnostic. Whether is_final
           // or not is load-bearing here: a lost final chunk leaves the
           // meeting Recording row stuck IN_PROGRESS forever (Pack E.1's
@@ -314,7 +329,7 @@ export class RecordingService {
             chunk_seq: chunkSeq,
             is_final: isFinal,
             chunk_size_bytes: chunkData.length,
-            attempts: maxRetries + 1,
+            attempts: attempt + 1,
             error_message: err?.message,
             error_name: err?.name,
             recording_meeting_id: this.meetingId,
@@ -322,7 +337,7 @@ export class RecordingService {
           });
           throw err;
         }
-        const delay = 500 * Math.pow(2, attempt);
+        const delay = Math.min(500 * Math.pow(2, attempt), 15_000);
         logJSON({
           level: "warn",
           msg: "[Recording] Chunk upload attempt failed; will retry",
@@ -335,7 +350,11 @@ export class RecordingService {
           recording_meeting_id: this.meetingId,
           recording_session_uid: this.sessionUid,
         });
-        await new Promise(resolve => setTimeout(resolve, delay));
+        const wasLeaving = leaving();
+        const until = Date.now() + delay;
+        while (Date.now() < until && leaving() === wasLeaving) {
+          await new Promise(resolve => setTimeout(resolve, Math.min(500, Math.max(1, until - Date.now()))));
+        }
       }
     }
   }

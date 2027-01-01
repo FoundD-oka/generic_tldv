@@ -18,6 +18,7 @@ from app.discord_notify import (
     handle_drive_export_completed,
     verify_webhook_signature,
 )
+from app.login_alert import check_google_login_alerts
 from app.sync import (
     schedule_upcoming_bots,
     single_account_mode_enabled,
@@ -75,6 +76,14 @@ async def sync_loop():
                 await schedule_upcoming_bots(db)
         except Exception as e:
             logger.error(f"Sync loop error: {e}")
+
+        # 予定の同期が失敗しても、ログイン切れの通知は止めない。
+        try:
+            from meeting_api.database import async_session_local
+            async with async_session_local() as db:
+                await check_google_login_alerts(db)
+        except Exception as e:
+            logger.error(f"Google login alert check failed: {e}")
 
         await asyncio.sleep(SYNC_INTERVAL_SECONDS)
 

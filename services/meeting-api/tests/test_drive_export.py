@@ -8,7 +8,9 @@ import pytest
 
 from meeting_api import sweeps
 from meeting_api.drive_export import (
+    build_combined_markdown,
     build_drive_markdown,
+    build_record_notice,
     drive_export_filename,
     queue_drive_export_if_needed,
     requeue_drive_export,
@@ -83,8 +85,103 @@ def test_build_drive_markdown_uses_calendar_meta_and_speaker_labels():
 
     assert "# 週次定例" in markdown
     assert "- 参加者: Alice, Bob" in markdown
-    assert "- [00:00] **Alice**: こんにちは" in markdown
-    assert "- [01:02] **Bob**: 進めます" in markdown
+    assert "- [L0001 00:00] **Alice（推定）**: こんにちは" in markdown
+    assert "- [L0002 01:02] **Bob（推定）**: 進めます" in markdown
+
+
+def _reliability_rows(meeting_id):
+    return [
+        Transcription(meeting_id=meeting_id, start_time=0, end_time=2, speaker="Alice",
+                      speaker_auto="Alice", text="こんにちは", language="ja"),
+        Transcription(meeting_id=meeting_id, start_time=5, end_time=6, speaker="Bob",
+                      text="   ", language="ja"),
+        Transcription(meeting_id=meeting_id, start_time=62, end_time=65, speaker="Bob",
+                      speaker_auto="Speaker 2", text="進めます", language="ja"),
+        Transcription(meeting_id=meeting_id, start_time=70, end_time=72, speaker="Unknown",
+                      speaker_auto="Unknown", text="はい", language="ja"),
+        Transcription(meeting_id=meeting_id, start_time=80, end_time=82, speaker=None,
+                      text="以上です", language="ja"),
+    ]
+
+
+def test_build_drive_markdown_numbers_lines_and_marks_speaker_reliability():
+    # Speaker names are guesses unless a person corrected them, and every
+    # spoken line gets a stable ID the minutes cite as evidence.
+    meeting = make_meeting(data={"calendar_event": _calendar_event()})
+
+    markdown = build_drive_markdown(meeting, _calendar_event(), _reliability_rows(meeting.id))
+
+    assert "- [L0001 00:00] **Alice（推定）**: こんにちは" in markdown
+    assert "- [L0002 01:02] **Bob（修正済み）**: 進めます" in markdown
+    assert "- [L0003 01:10] **話者不明**: はい" in markdown
+    assert "- [L0004 01:20] **話者不明**: 以上です" in markdown
+    assert "L0005" not in markdown  # blank rows get no line ID
+    assert "- 日時（予定）: 2026-07-03(金) 10:00〜11:00 JST" in markdown
+    assert "- 話者名: 自動推定（人による修正 1件、話者不明 2/4行）" in markdown
+
+
+def test_build_drive_markdown_uses_hours_for_long_meetings_and_keeps_one_line_per_utterance():
+    # "105:30" would not be a valid transcript time for the minutes validator.
+    meeting = make_meeting(data={"calendar_event": _calendar_event()})
+    rows = [Transcription(meeting_id=meeting.id, start_time=6330, end_time=6332, speaker="Alice",
+                          speaker_auto="Alice", text="一行目\n二行目\r\n三行目", language="ja")]
+
+    markdown = build_drive_markdown(meeting, _calendar_event(), rows)
+
+    assert "- [L0001 1:45:30] **Alice（推定）**: 一行目 二行目 三行目" in markdown
+
+
+def test_cluster_rename_of_unnamed_speaker_counts_as_human_correction():
+    # Renaming a cluster that had no auto label leaves speaker_auto NULL; the
+    # saved cluster correction is what proves a person named it.
+    meeting = make_meeting(data={
+        "calendar_event": _calendar_event(),
+        "speaker_corrections": {"clusters": {"c1": "Carol"}},
+    })
+    rows = [
+        Transcription(meeting_id=meeting.id, start_time=0, end_time=2, speaker="Carol",
+                      speaker_auto=None, speaker_cluster="c1", text="お願いします", language="ja"),
+        Transcription(meeting_id=meeting.id, start_time=3, end_time=4, speaker="Dave",
+                      speaker_auto=None, speaker_cluster="c2", text="はい", language="ja"),
+    ]
+
+    markdown = build_drive_markdown(meeting, _calendar_event(), rows)
+    notice = build_record_notice(meeting, _calendar_event(), rows, with_minutes=True)
+
+    assert "- [L0001 00:00] **Carol（修正済み）**: お願いします" in markdown
+    assert "- [L0002 00:03] **Dave（推定）**: はい" in markdown
+    assert "人による修正 1件" in markdown
+    assert "人による修正は1件" in notice
+
+
+def test_record_notice_states_how_far_the_record_can_be_trusted():
+    meeting = make_meeting(
+        data={"calendar_event": _calendar_event()},
+        start_time=datetime(2026, 7, 3, 1, 2, 0),  # naive UTC = 10:02 JST
+        end_time=datetime(2026, 7, 3, 1, 58, 0),
+    )
+
+    notice = build_record_notice(meeting, _calendar_event(), _reliability_rows(meeting.id), with_minutes=True)
+
+    assert notice.startswith("# この記録の扱い（AI・読み手向け）\n")
+    assert "人による内容確認はしていない" in notice
+    assert "人による修正は1件、話者不明は4行中2行（50%）" in notice
+    assert "発言者や担当者を話者名だけで断定しない" in notice
+    assert "2026-07-03(金) 10:02〜10:58 JST（予定 10:00〜11:00）" in notice
+    assert "記録にないことは「話されなかった」ことを意味しない" in notice
+    assert "「カボスの所感」はカボスの解釈" in notice
+    assert "〔根拠 L0012〕" in notice
+
+    plain = build_record_notice(meeting, _calendar_event(), [], with_minutes=False)
+    assert "文字起こしなし" in plain
+    assert "カボスの所感" not in plain
+
+
+def test_combined_markdown_puts_record_notice_before_minutes():
+    combined = build_combined_markdown("議事録本文", "全文", notice="# この記録の扱い\n\n- 注意\n\n")
+
+    assert combined.startswith("# この記録の扱い\n\n- 注意\n\n# 議事録\n\n議事録本文")
+    assert combined.endswith("# 文字起こし（全文）\n\n全文")
 
 
 @pytest.mark.asyncio
@@ -120,7 +217,9 @@ async def test_run_drive_export_uploads_markdown_and_marks_done():
     assert meeting.data["drive_export"]["file_id"] == "drive-file-1"
     filename, content = uploaded.await_args.args
     assert filename == "2026-07-03_1000_週次定例.md"
-    assert "**Alice**: 完了です" in content
+    assert "- [L0001 00:00] **Alice（推定）**: 完了です" in content
+    assert content.startswith("# この記録の扱い（AI・読み手向け）\n")
+    assert "カボスの所感" not in content  # transcript-only export has no minutes
     assert db.commit.await_count == 2
 
 
@@ -152,7 +251,7 @@ async def test_run_drive_export_non_calendar_meeting_uses_meeting_metadata():
     assert meeting.data["drive_export"]["status"] == "done"
     filename, content = uploaded.await_args.args
     assert filename.endswith(".md")
-    assert "**Alice**: 手動参加" in content
+    assert "**Alice（推定）**: 手動参加" in content
 
 
 @pytest.mark.asyncio
@@ -174,6 +273,79 @@ async def test_upload_markdown_to_drive_supports_shared_drives(monkeypatch):
         await upload_markdown_to_drive("note.md", "# hi")
 
     assert client.post.await_args.kwargs["params"]["supportsAllDrives"] == "true"
+
+
+def _drive_client(*, get_mime=None):
+    created = MagicMock(status_code=200)
+    created.json = MagicMock(return_value={"id": "new-doc", "webViewLink": "https://docs/new-doc"})
+    patched = MagicMock(status_code=200)
+    patched.json = MagicMock(return_value={"id": "doc-1", "webViewLink": "https://docs/doc-1"})
+    meta = MagicMock(status_code=200)
+    meta.json = MagicMock(return_value={"id": "doc-1", "mimeType": get_mime})
+    client = AsyncMock()
+    client.post = AsyncMock(return_value=created)
+    client.patch = AsyncMock(return_value=patched)
+    client.get = AsyncMock(return_value=meta)
+    ctx = MagicMock()
+    ctx.__aenter__ = AsyncMock(return_value=client)
+    ctx.__aexit__ = AsyncMock(return_value=False)
+    return client, ctx
+
+
+def _sent_metadata(call) -> dict:
+    import json as _json
+    body = call.kwargs["content"].decode("utf-8")
+    start = body.index("\r\n\r\n") + 4
+    return _json.loads(body[start:body.index("\r\n", start)])
+
+
+@pytest.mark.asyncio
+async def test_upload_converts_markdown_into_google_doc(monkeypatch):
+    from meeting_api.drive_export import GOOGLE_DOC_MIME, upload_markdown_to_drive
+
+    monkeypatch.setenv("KABOSU_DRIVE_FOLDER_ID", "folder")
+    client, ctx = _drive_client()
+    with patch("meeting_api.drive_export.refresh_google_access_token", new=AsyncMock(return_value="tok")), \
+         patch("meeting_api.drive_export.httpx.AsyncClient", return_value=ctx):
+        result = await upload_markdown_to_drive("2026-07-03_1000_週次定例.md", "# 議事録")
+
+    metadata = _sent_metadata(client.post.await_args)
+    assert metadata["mimeType"] == GOOGLE_DOC_MIME
+    assert metadata["name"] == "2026-07-03_1000_週次定例"
+    assert metadata["parents"] == ["folder"]
+    assert b"Content-Type: text/markdown" in client.post.await_args.kwargs["content"]
+    assert result["id"] == "new-doc"
+
+
+@pytest.mark.asyncio
+async def test_upload_replaces_existing_google_doc_in_place(monkeypatch):
+    from meeting_api.drive_export import GOOGLE_DOC_MIME, upload_markdown_to_drive
+
+    monkeypatch.setenv("KABOSU_DRIVE_FOLDER_ID", "folder")
+    client, ctx = _drive_client(get_mime=GOOGLE_DOC_MIME)
+    with patch("meeting_api.drive_export.refresh_google_access_token", new=AsyncMock(return_value="tok")), \
+         patch("meeting_api.drive_export.httpx.AsyncClient", return_value=ctx):
+        result = await upload_markdown_to_drive("note.md", "# hi", file_id="doc-1")
+
+    assert client.patch.await_args.args[0].endswith("/doc-1")
+    assert "parents" not in _sent_metadata(client.patch.await_args)
+    client.post.assert_not_awaited()
+    assert result["id"] == "doc-1"
+
+
+@pytest.mark.asyncio
+async def test_upload_recreates_legacy_markdown_file_as_google_doc(monkeypatch):
+    from meeting_api.drive_export import GOOGLE_DOC_MIME, upload_markdown_to_drive
+
+    monkeypatch.setenv("KABOSU_DRIVE_FOLDER_ID", "folder")
+    client, ctx = _drive_client(get_mime="text/markdown")
+    with patch("meeting_api.drive_export.refresh_google_access_token", new=AsyncMock(return_value="tok")), \
+         patch("meeting_api.drive_export.httpx.AsyncClient", return_value=ctx):
+        result = await upload_markdown_to_drive("note.md", "# hi", file_id="legacy-md")
+
+    client.patch.assert_not_awaited()
+    assert _sent_metadata(client.post.await_args)["mimeType"] == GOOGLE_DOC_MIME
+    assert result["id"] == "new-doc"
 
 
 @pytest.mark.asyncio

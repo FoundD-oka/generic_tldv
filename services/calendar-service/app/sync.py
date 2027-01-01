@@ -271,6 +271,8 @@ async def schedule_upcoming_bots(db: AsyncSession) -> int:
                 "bot_name": KABOSU_BOT_NAME,
                 "language": KABOSU_BOT_LANGUAGE,
                 "voice_agent_enabled": KABOSU_VOICE_AGENT_ENABLED,
+                # The recording notice is posted relative to the scheduled start.
+                "scheduled_start_time": _dt_iso(event.start_time),
                 "automatic_leave": {
                     "max_time_left_alone": KABOSU_POST_MEETING_AUTO_STOP_TIMEOUT_MS,
                 },

@@ -304,6 +304,7 @@ export class UnifiedRecordingPipeline {
       return;
     }
     this.stopping = true;
+    this.recordingService.limitUploads();
 
     // Stop the source. Implementations are responsible for emitting their
     // final chunk with isFinal=true before stop() resolves.

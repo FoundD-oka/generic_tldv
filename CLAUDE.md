@@ -1,4 +1,4 @@
-# Vexa
+# 録音カボス
 
 <!-- hw:begin -->
 開発時は `.hw/instructions.md` を読み、プロジェクト固有の条件は `.hw/project.json` と既存資料を参照する。

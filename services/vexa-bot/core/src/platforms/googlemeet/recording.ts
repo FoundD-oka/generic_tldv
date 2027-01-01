@@ -479,24 +479,43 @@ export async function startGoogleRecording(page: Page, botConfig: BotConfig): Pr
                        /devices\//.test(name);
               };
 
+              // 名前の span を持たないタイルでは、Meet の操作ボタンのラベルが
+              // 名前として拾われる。「背景とエフェクト」は Bot 自身のタイルにだけ
+              // 出るボタンなので Bot 名に読み替える。固定/固定解除のラベルは
+              // 画面共有タイルのボタンなので名前として扱わない。
+              const isSelfTileControlLabel = (label: string): boolean =>
+                /^(背景とエフェクト|ビジュアル エフェクトを適用|backgrounds and effects|apply visual effects)$/i.test(label);
+              const isPinControlLabel = (label: string): boolean =>
+                /^(un)?pin .+ (from|to) your main screen$/i.test(label) ||
+                /メイン画面に固定します$/.test(label) ||
+                /固定を解除します$/.test(label);
+              const configuredBotName = String(botConfigData?.botName || botConfigData?.name || '').trim();
+              const resolveFallbackLabel = (raw: string | null | undefined): string | null => {
+                const label = (raw || '').trim();
+                if (label.length <= 1 || label.length >= 50 || isJunkName(label)) return null;
+                if (isSelfTileControlLabel(label)) return configuredBotName || null;
+                if (isPinControlLabel(label)) return null;
+                return label;
+              };
+
               // Fallbacks
               const selfName = participantElement.getAttribute('data-self-name');
               if (selfName && selfName.trim() && !isJunkName(selfName.trim())) return selfName.trim();
 
               // aria-label on the container or any descendant (catches Spaces/Chat device participants)
-              const ariaLabel = participantElement.getAttribute('aria-label');
-              if (ariaLabel && ariaLabel.trim().length > 1 && ariaLabel.trim().length < 50 && !isJunkName(ariaLabel.trim())) return ariaLabel.trim();
+              const containerLabel = resolveFallbackLabel(participantElement.getAttribute('aria-label'));
+              if (containerLabel) return containerLabel;
               const ariaChild = participantElement.querySelector('[aria-label]') as HTMLElement | null;
               if (ariaChild) {
-                const childLabel = ariaChild.getAttribute('aria-label')?.trim();
-                if (childLabel && childLabel.length > 1 && childLabel.length < 50 && !isJunkName(childLabel)) return childLabel;
+                const childLabel = resolveFallbackLabel(ariaChild.getAttribute('aria-label'));
+                if (childLabel) return childLabel;
               }
 
               // data-tooltip on any descendant
               const tooltipEl = participantElement.querySelector('[data-tooltip]') as HTMLElement | null;
               if (tooltipEl) {
-                const tooltip = tooltipEl.getAttribute('data-tooltip')?.trim();
-                if (tooltip && tooltip.length > 1 && tooltip.length < 50 && !isJunkName(tooltip)) return tooltip;
+                const tooltip = resolveFallbackLabel(tooltipEl.getAttribute('data-tooltip'));
+                if (tooltip) return tooltip;
               }
 
               const idToDisplay = getGoogleParticipantId(participantElement);
@@ -1095,6 +1114,10 @@ export async function startGoogleRecording(page: Page, botConfig: BotConfig): Pr
               }
 
               if (currentParticipantCount <= 1) {
+                // Posting the recording notice swaps the People panel for the chat, and
+                // the count drops until the panel is back. everyoneLeftTimeout can be as
+                // short as 1 s, so that dip alone would end the recording.
+                if (Date.now() < ((window as any).__vexaAloneCheckPausedUntil || 0)) return;
                 // v0.10.5 #285 Layer 2 — audio cross-validate before incrementing
                 // aloneTime. If audio activity within last 120s, the meeting has
                 // speakers regardless of what the DOM count says (DOM heuristic

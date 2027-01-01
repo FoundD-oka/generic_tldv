@@ -171,6 +171,39 @@ async def test_sweep_unfinalized_recordings_finalizes_existing_jsonb_without_sto
 
 
 @pytest.mark.asyncio
+async def test_sweep_leaves_a_recording_alone_while_the_exit_job_assembles_it():
+    """A day-long recording takes many minutes; doing it twice would also stall every other sweep."""
+    meeting = make_meeting(
+        id=10064,
+        user_id=1523,
+        status=MeetingStatus.COMPLETED.value,
+        data={"recording_enabled": True, "recordings": [{
+            "id": 1, "session_uid": "s", "status": "completed",
+            "media_files": [{"type": "audio", "format": "webm", "storage_path": "recordings/1523/1/s/audio/000000.webm"}],
+        }]},
+        created_at=datetime.utcnow() - timedelta(minutes=30),
+    )
+    db = AsyncMock()
+    db.execute = AsyncMock(side_effect=[
+        FetchAllResult([(10064,)]), MockResult(items=[meeting]), MockResult(items=[]),
+    ])
+
+    @asynccontextmanager
+    async def db_session_factory():
+        yield db
+
+    redis_client = AsyncMock()
+    redis_client.set = AsyncMock(return_value=None)  # someone else holds the lock
+    with patch("meeting_api.meetings.get_redis", return_value=redis_client), \
+         patch("meeting_api.recording_finalizer.finalize_recording_master", new=AsyncMock()) as finalize:
+        swept = await sweeps._sweep_unfinalized_recordings(db_session_factory)
+
+    assert swept == 0
+    finalize.assert_not_awaited()
+    redis_client.delete.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_sweep_unfinalized_recordings_skips_storage_init_without_candidate_rows():
     db = AsyncMock()
     db.execute = AsyncMock(return_value=FetchAllResult([]))

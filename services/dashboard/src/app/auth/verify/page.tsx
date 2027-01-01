@@ -263,7 +263,7 @@ export default function VerifyPage() {
         </Suspense>
 
         <p className="text-center text-xs text-muted-foreground mt-6">
-          カボス ダッシュボード
+          録音カボス ダッシュボード
         </p>
       </div>
     </div>

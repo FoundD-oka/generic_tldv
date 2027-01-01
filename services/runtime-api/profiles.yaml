@@ -29,7 +29,11 @@ profiles:
       # during admission-verification + graceful leave. Exit 137 observed
       # on helm meetings 9+10 + compose 18 after 10-20s active. 2.5× headroom
       # absorbs Teams-side memory spikes without affecting bot scheduling.
-      memory_limit: "2560Mi"
+      # Bumped 2560Mi → 3584Mi (2026-12-03): 仮想カメラ（録画告知画像）を
+      # 有効にしてから、実会議の Bot のメモリ最大値が 2560Mi に届いていた。
+      # カメラは 2026-12-22 に止めたが、2026-12-29 の101分の会議で最大 2325MiB まで
+      # 使ったので、2560Mi には戻さない。
+      memory_limit: "3584Mi"
       shm_size: 2147483648     # 2GB shared memory for browser
     idle_timeout: 0          # managed by meeting-api (scheduler + bot-side timers)
     auto_remove: false

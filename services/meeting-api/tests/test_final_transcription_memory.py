@@ -24,6 +24,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import tracemalloc
@@ -57,14 +58,16 @@ SAMPLE_WIDTH = 2
 # Fixtures / helpers
 # ---------------------------------------------------------------------------
 
-def _write_silence_wav(path: str, size_mib: int) -> int:
-    """Write a 16k mono 16-bit silent WAV of roughly `size_mib` MiB.
+def _write_tone_wav(path: str, size_mib: int) -> int:
+    """Write an audible 16k mono 16-bit WAV of roughly `size_mib` MiB.
+
+    Audible, because a recording in which nobody talks is not sent at all.
 
     Written in chunks so building the fixture never allocates the whole file
     in the test process either.
     """
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    chunk = b"\x00" * (4 * MIB)
+    chunk = struct.pack("<hh", 4000, -4000) * MIB
     with wave.open(path, "wb") as wav_file:
         wav_file.setnchannels(1)
         wav_file.setsampwidth(SAMPLE_WIDTH)
@@ -225,7 +228,7 @@ async def test_mixed_master_peak_memory_does_not_scale_with_audio_length(
 
     for size_mib in (48, 192):
         wav_path = str(storage_root / BASE / "audio" / "master.wav")
-        wav_size = _write_silence_wav(wav_path, size_mib)
+        wav_size = _write_tone_wav(wav_path, size_mib)
         transport = DrainTransport()
         _install_transport(monkeypatch, transport)
 
@@ -272,11 +275,11 @@ async def test_lane_peak_memory_does_not_scale_with_lane_total(
         "storage_path": f"{BASE}/audio/master.wav",
         "finalized_by": "recording_finalizer.master",
     }]
-    _write_silence_wav(str(storage_root / BASE / "audio" / "master.wav"), 4)
+    _write_tone_wav(str(storage_root / BASE / "audio" / "master.wav"), 4)
     total_bytes = 0
     for idx, key in enumerate(lane_keys):
         lane_path = f"{BASE}/lane-{key}/master.wav"
-        total_bytes += _write_silence_wav(str(storage_root / lane_path), 64)
+        total_bytes += _write_tone_wav(str(storage_root / lane_path), 64)
         media_files.append({
             "id": 2100 + idx, "type": f"lane-{key}", "format": "wav",
             "storage_backend": "local",
@@ -405,7 +408,7 @@ async def test_temp_dir_is_removed_on_success_failure_and_lane_fallback(
     tmp_path, monkeypatch, storage_root, temp_root
 ):
     wav_path = str(storage_root / BASE / "audio" / "master.wav")
-    _write_silence_wav(wav_path, 4)
+    _write_tone_wav(wav_path, 4)
 
     # 1) success
     _install_transport(monkeypatch, DrainTransport())

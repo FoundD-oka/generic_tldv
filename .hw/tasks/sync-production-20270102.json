@@ -1,0 +1,62 @@
+{
+  "schema": 1,
+  "id": "sync-production-20270102",
+  "status": "implemented",
+  "request": "本番で動いているのにコミットしていない変更を見分けて、1本のPRにまとめる",
+  "original_request": "PRにする",
+  "purpose": "main から会議アプリや録音Botを作り直しても、本番に入っている直しが抜けないようにする。録音の途切れ、話者のずれ、議事録やログイン切れの通知が、作り直しをきっかけに元へ戻るのを防ぐ",
+  "acceptance": [
+    "会議アプリとカレンダーの、このPRのソースと本番コンテナの中身が一致する。違うのは、main の方が新しい database.py だけ",
+    "録音Botの、このPRから作った実行ファイルと本番イメージの実行ファイルが一致する（テスト・型定義・source map を除く）",
+    "main にある直しを消さない",
+    "各サービスのテストと .hw/verify.sh が通る",
+    "公開リポジトリに、実在の人名・取引先名・会議の発言・各種ID・鍵を入れない",
+    "マージはユーザーの確認を取ってから行う"
+  ],
+  "deliverable": [
+    "サービスごとにコミットを分けた、main 向けのPR1本",
+    "先に開いていたPR #86（Googleログイン切れのときのゲスト参加）と #88（録音の一覧取りで会議アプリが止まらない修正）も含む"
+  ],
+  "constraints": [
+    "本番のコンテナ、.env、手元の作業フォルダーは変えない",
+    "テストの削除・skip・期待値の緩和をしない",
+    "調査メモと、取引先名やIDが入った作業記録は入れない"
+  ],
+  "confirmed": [
+    "login_alert.py と main.py からの呼び出しは本番のカレンダーのイメージにしかなかったので、そこから取り出した",
+    "sweeps.py は手元の作業フォルダーより本番の版が新しかったので、本番の版を使った",
+    "仮想カメラの初期値は手元では true だったが、本番は上書きで false にしているので false にした",
+    "Botのメモリ上限は本番で 3584MiB。カメラを止めたあとの 2026-12-29 の会議（101分）で最大 2325MiB を使っていたので、上限は下げない。静的検査の基準も 2560MiB から 3584MiB へ上げた",
+    "テストに入っていた実在の名前と実際の発言らしい文は、架空のものに替えた"
+  ],
+  "known_limits": [
+    "ダッシュボードは製品名の表示だけを本番と照合した。画面のソース全体と本番イメージの一致は確かめていない",
+    "main にマージすると、ダッシュボードの変更をきっかけに Cloud Run への自動反映が動く"
+  ],
+  "review_required": true,
+  "review_paths": [
+    "services/meeting-api/**",
+    "services/calendar-service/**",
+    "services/vexa-bot/**",
+    "services/haas-transcriber/**",
+    "services/dashboard/**",
+    "services/runtime-api/profiles.yaml",
+    "deploy/compose/docker-compose.yml",
+    "tests3/checks/registry.json"
+  ],
+  "sources": [
+    "2027-01-02 ユーザー: PRにする（提示した案は、本番で動いているのにコミットしていない変更を整理して、録音カボスの新しいPRにする。中身を1つずつ見分け、マージの前にもう一度聞く）"
+  ],
+  "evidence": {
+    "tests": "2027-01-02、このPRの版で meeting-api 1084件、calendar-service 108件、haas-transcriber 67件、dashboard 450件（型検査と lint の件数検査も）、録音Botの npm test 全体が合格。.hw/verify.sh は既知の失敗3件のみ",
+    "production_match": "2027-01-02、meeting-api は database.py 以外、calendar-service は全ファイルが稼働中のコンテナと一致。録音Botは、本番イメージの中で作り直した実行ファイル（テスト・型定義・source map を除く）が本番と一致",
+    "privacy": "追加行とコミット文を、人名・取引先名・会議コードの一覧と照合し、実在の情報は0件"
+  },
+  "review": "2027-01-02 の独立レビュー2件（会議アプリとカレンダー / 録音Botと文字起こしと設定）は、どちらも1回目 fail。(1) ダッシュボードのコミットに node_modules などの生成物が混ざっていた → push 前にコミットを作り直して除いた。(2) 議事録の完了を待つ間、録音Botの停止などの定期処理が止まる → 本番に前からある不具合で、compose の初期値では起きないため、このPRでは直さず remaining に残した。ほかに、ログイン切れ通知のテストを強め（わざと壊した15通りをすべて検出）、README の説明と haas_clipd.cpp の出典を足した。直したあとの再レビューはしていない",
+  "remaining": [
+    "議事録の完了を待つ間（1会議につき最長30分）、録音Botの停止・固まった会議の救済・録音の復旧が同じループで待たされる。KABOSU_POST_MEETING_PACKAGE_ENABLED=true のときだけ起きる（sweeps.py の start_sweeps → run_drive_export → generate_minutes）",
+    "Discord への通知が再送待ちの間に話者名を直して文書を作り直すと、どちらの通知も届かない",
+    "ゲスト参加に成功した会議でも、ログイン切れの通知に「参加できませんでした」と書く",
+    "このPRから作り直したイメージでの、実際の会議の確認"
+  ]
+}

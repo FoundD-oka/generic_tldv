@@ -14,7 +14,7 @@ import os
 import secrets
 import time
 import uuid as uuid_lib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Literal, Optional
 
 import httpx
@@ -55,6 +55,19 @@ from .post_meeting import run_all_tasks, run_status_webhook_task
 from .retry import with_retry
 
 logger = logging.getLogger("meeting_api.meetings")
+
+# 録音カボス: Bot が入室後に会議のチャットへ1回だけ投稿する録画告知。
+DEFAULT_JOIN_CHAT_NOTICE = "この会議は議事録の作成のために録画されています。"
+# People outside the organization only see messages sent after they joined, and the
+# bot joins about two minutes early. Wait until most participants are there.
+JOIN_CHAT_NOTICE_DELAY = timedelta(minutes=2)
+
+# Google Meet itself ends a meeting after 24 hours. This limit only stops a bot that
+# failed to notice the end, so it leaves room for joining early and a late admission.
+DEFAULT_MAX_BOT_TIME_MS = 25 * 60 * 60 * 1000
+# Recording chunks are uploaded with the meeting token, and the last ones only after
+# the bot was told to stop. A token that expires earlier loses the rest of the audio.
+MEETING_TOKEN_GRACE_SECONDS = 60 * 60
 
 router = APIRouter()
 
@@ -406,6 +419,22 @@ class _SpawnRetryableError(Exception):
     """Runtime API spawn failure that is provably safe to resend."""
 
 
+def _resolve_authenticated_join(req: "MeetingCreate") -> bool:
+    """Bot を保存済みの Google ログインで参加させるかを決める。
+
+    リクエストが authenticated を明示していればその値に従う。
+    明示がなく、BOT_MEET_AUTHENTICATED_DEFAULT=true の Google Meet 参加なら True にする。
+    ダッシュボードからの手動参加は authenticated を送らないため、この既定がないと
+    ゲスト参加になり、Google 側の判定で入室できないことがある。
+    """
+    if "authenticated" in req.model_fields_set and req.authenticated is not None:
+        return bool(req.authenticated)
+    platform = getattr(req.platform, "value", req.platform)
+    if platform != "google_meet":
+        return False
+    return os.getenv("BOT_MEET_AUTHENTICATED_DEFAULT", "false").lower() == "true"
+
+
 def _spawn_is_retryable(exc: Exception) -> bool:
     """Only resend when the request is known not to have created a container.
 
@@ -741,6 +770,29 @@ async def _find_meeting_any_status(
     return meeting
 
 
+def _join_chat_notice(platform: Platform, recording_enabled: bool) -> Optional[str]:
+    """Chat notice for this bot, or None when nothing should be posted.
+
+    Only recorded Google Meet meetings are told they are being recorded.
+    BOT_JOIN_CHAT_NOTICE replaces the text; an empty value turns the notice off.
+    """
+    if platform != Platform.GOOGLE_MEET or not recording_enabled:
+        return None
+    return os.getenv("BOT_JOIN_CHAT_NOTICE", DEFAULT_JOIN_CHAT_NOTICE).strip() or None
+
+
+def _join_chat_notice_not_before(scheduled_start: Optional[datetime]) -> Optional[str]:
+    """Earliest time (ISO 8601, UTC) to post the chat notice, or None for "right away"."""
+    if scheduled_start is None:
+        return None
+    if scheduled_start.tzinfo is None:
+        scheduled_start = scheduled_start.replace(tzinfo=timezone.utc)
+    try:
+        return (scheduled_start + JOIN_CHAT_NOTICE_DELAY).astimezone(timezone.utc).isoformat()
+    except OverflowError:  # year 1 or 9999
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
@@ -998,8 +1050,11 @@ async def request_bot(
 
     # Create meeting record
     meeting_data: Dict[str, Any] = {}
+    use_authenticated_join = _resolve_authenticated_join(req)
     if "authenticated" in req.model_fields_set and req.authenticated is not None:
         meeting_data["authenticated"] = bool(req.authenticated)
+    elif use_authenticated_join:
+        meeting_data["authenticated"] = True
     if req.passcode:
         meeting_data["passcode"] = req.passcode
     if req.meeting_url:
@@ -1064,15 +1119,6 @@ async def request_bot(
     except Exception:
         pass
 
-    # Mint meeting token
-    try:
-        meeting_token = mint_meeting_token(meeting_id, current_user.id, req.platform.value, native_meeting_id, ttl_seconds=10800)
-    except Exception as e:
-        logger.error(f"Failed to mint MeetingToken for meeting {meeting_id}: {e}")
-        new_meeting.status = MeetingStatus.FAILED.value
-        await db.commit()
-        raise HTTPException(status_code=500, detail="Failed to mint meeting token")
-
     # Build BOT_CONFIG — load user data directly from DB (UserProxy doesn't carry it)
     user_recording_config = {}
     user_bot_config = {}
@@ -1090,10 +1136,11 @@ async def request_bot(
 
     # System defaults for timeouts (ms)
     SYSTEM_DEFAULTS = {
-        "max_bot_time": 10800000,         # 3h
+        "max_bot_time": DEFAULT_MAX_BOT_TIME_MS,
         "max_wait_for_admission": 900000, # 15 min
         "max_time_left_alone": 900000,    # 15 min
-        "no_one_joined_timeout": 120000,  # 2 min
+        # Calendar bots join 2 min early; give attendees time to arrive.
+        "no_one_joined_timeout": 360000,  # 6 min
     }
 
     # Resolution order: per-request → user.data.bot_config → system defaults
@@ -1115,6 +1162,18 @@ async def request_bot(
     resolved_max_wait_for_admission = resolve_timeout("max_wait_for_admission")
     resolved_max_time_left_alone = resolve_timeout("max_time_left_alone")
     resolved_no_one_joined_timeout = resolve_timeout("no_one_joined_timeout")
+
+    # Mint meeting token
+    try:
+        meeting_token = mint_meeting_token(
+            meeting_id, current_user.id, req.platform.value, native_meeting_id,
+            ttl_seconds=resolved_max_bot_time // 1000 + MEETING_TOKEN_GRACE_SECONDS,
+        )
+    except Exception as e:
+        logger.error(f"Failed to mint MeetingToken for meeting {meeting_id}: {e}")
+        new_meeting.status = MeetingStatus.FAILED.value
+        await db.commit()
+        raise HTTPException(status_code=500, detail="Failed to mint meeting token")
 
     # Persist the effective capture intent before launching the bot, including
     # user/environment defaults. Finalization must know to wait for audio even
@@ -1178,9 +1237,18 @@ async def request_bot(
         bot_config["defaultAvatarUrl"] = req.default_avatar_url
     if os.getenv("SHOW_AVATAR", "true").lower() == "false":
         bot_config["showAvatar"] = False
+    # 録音カボス: Bot の仮想カメラに「録画中」の告知画像を映す。既定は従来どおり OFF。
+    if os.getenv("BOT_CAMERA_ENABLED", "false").lower() == "true":
+        bot_config["cameraEnabled"] = True
+    join_chat_notice = _join_chat_notice(req.platform, bot_config["recordingEnabled"])
+    if join_chat_notice:
+        bot_config["joinChatNotice"] = join_chat_notice
+        not_before = _join_chat_notice_not_before(req.scheduled_start_time)
+        if not_before:
+            bot_config["joinChatNoticeNotBefore"] = not_before
     if meeting_data.get("capture_modes"):
         bot_config["captureModes"] = meeting_data["capture_modes"]
-    if req.authenticated:
+    if use_authenticated_join:
         minio_endpoint = os.environ.get("MINIO_ENDPOINT", "minio:9000")
         minio_secure = os.environ.get("MINIO_SECURE", "false").lower() == "true"
         s3_endpoint_url = f"{'https' if minio_secure else 'http'}://{minio_endpoint}"
