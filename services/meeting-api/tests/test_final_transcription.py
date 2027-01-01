@@ -906,3 +906,39 @@ async def test_missing_master_with_recording_row_only_is_not_skipped():
 
     assert meeting.data["final_transcription"]["status"] == "queued"
     assert meeting.data["final_transcription"]["last_error"] == "recording_master_not_ready"
+
+
+@pytest.mark.asyncio
+async def test_sweep_resumes_a_stale_run_in_parts_after_a_restart():
+    """Finished parts are kept, so at most one part is sent to the provider twice."""
+    meeting = _meeting_with_audio_master(data={
+        "final_transcription": {
+            "status": "running",
+            "attempts": 1,
+            "run_id": "stale-run",
+            "lease_expires_at": "2000-01-01T00:00:00",
+            "provider": "gemini",
+            "provider_started_at": "2026-07-13T00:00:00",
+            "resumable": True,
+        },
+    })
+    db = AsyncMock()
+    db.execute = AsyncMock(side_effect=[
+        FetchAllResult([(TEST_MEETING_ID,)]),
+        MockResult([meeting]),
+    ])
+
+    @asynccontextmanager
+    async def db_session_factory():
+        yield db
+
+    with patch("meeting_api.final_transcription.attributes.flag_modified", new=MagicMock()), \
+         patch(
+             "meeting_api.final_transcription.run_deferred_transcription",
+             new=AsyncMock(return_value=DeferredTranscriptionResult(
+                 meeting_id=TEST_MEETING_ID, segment_count=1, speakers=["Alice"],
+                 source_recording_path="master.webm", replaced_realtime_count=0,
+             )),
+         ) as run:
+        assert await sweeps._sweep_final_transcription_jobs(db_session_factory) == 1
+    run.assert_awaited_once()

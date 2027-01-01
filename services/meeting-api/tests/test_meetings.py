@@ -168,12 +168,33 @@ class TestCreateMeeting:
             assert "userdataS3Path" not in config
 
     @pytest.mark.asyncio
+    async def test_no_one_joined_default_waits_six_minutes(self, client, mock_db):
+        # Calendar bots join 2 minutes early; a 2-minute wait left before
+        # attendees arrived and lost the whole meeting.
+        _setup_create_meeting_db(mock_db)
+        with patch("meeting_api.meetings._spawn_via_runtime_api", new_callable=AsyncMock,
+                   return_value={"container_id": TEST_CONTAINER_ID, "name": TEST_CONTAINER_NAME}) as spawn, \
+             patch("meeting_api.meetings.mint_meeting_token", return_value="fake.jwt.token"), \
+             patch("meeting_api.meetings.async_session_local") as factory:
+            inner = AsyncMock()
+            inner.add = MagicMock()
+            factory.return_value.__aenter__ = AsyncMock(return_value=inner)
+            factory.return_value.__aexit__ = AsyncMock(return_value=False)
+            response = await client.post(
+                "/bots", json={"platform": "google_meet", "native_meeting_id": "abc-defg-hij"},
+            )
+        assert response.status_code == 201
+        assert response.json()["data"]["resolved_timeouts"]["no_one_joined_timeout"] == 360000
+        config = json.loads(spawn.call_args.kwargs["config"]["env"]["BOT_CONFIG"])
+        assert config["automaticLeave"]["noOneJoinedTimeout"] == 360000
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("request_override,user_override,expected_ms", [
-        (None, None, 10800000),
+        (None, None, 25 * 3600 * 1000),  # a 24-hour meeting must not hit the limit
         (None, 5400000, 5400000),
         (1800000, 5400000, 1800000),
     ])
-    async def test_max_bot_time_reaches_scheduler_with_three_hour_token(
+    async def test_max_bot_time_reaches_scheduler_and_the_token_outlives_the_bot(
         self, client, mock_db, request_override, user_override, expected_ms,
     ):
         _setup_create_meeting_db(mock_db)
@@ -206,7 +227,9 @@ class TestCreateMeeting:
             response = await client.post("/bots", json=payload)
             after = time.time()
         assert response.status_code == 201
-        assert mint.call_args.kwargs["ttl_seconds"] == 10800
+        # Recording uploads are refused once the token expires, and the bot still
+        # uploads its last chunks after it was told to stop.
+        assert mint.call_args.kwargs["ttl_seconds"] == expected_ms // 1000 + 3600
         assert response.json()["data"]["resolved_timeouts"]["max_bot_time"] == expected_ms
         scheduler_calls = [c for c in http_client.post.call_args_list
                            if c.args and c.args[0].endswith("/scheduler/jobs")]
@@ -991,3 +1014,74 @@ class TestUpdateBotConfig:
             json={"language": "es"},
         )
         assert resp.status_code == 403
+
+
+class TestAuthenticatedJoinDefault:
+    """手動参加（authenticated 未指定）でも保存済み Google ログインで参加させる既定。"""
+
+    async def _post_bot(self, client, mock_db, body):
+        _setup_create_meeting_db(mock_db)
+        runtime_resp = {"container_id": TEST_CONTAINER_ID, "name": TEST_CONTAINER_NAME}
+        with patch("meeting_api.meetings._spawn_via_runtime_api", new_callable=AsyncMock, return_value=runtime_resp) as mock_spawn:
+            with patch("meeting_api.meetings.mint_meeting_token", return_value="fake.jwt.token"):
+                with patch("meeting_api.meetings.async_session_local") as mock_sf:
+                    inner = AsyncMock()
+                    inner.add = MagicMock()
+                    inner.commit = AsyncMock()
+                    mock_sf.return_value.__aenter__ = AsyncMock(return_value=inner)
+                    mock_sf.return_value.__aexit__ = AsyncMock(return_value=False)
+                    resp = await client.post("/bots", json=body)
+        assert resp.status_code == 201
+        return json.loads(mock_spawn.await_args.kwargs["config"]["env"]["BOT_CONFIG"])
+
+    @pytest.mark.asyncio
+    async def test_manual_google_meet_join_uses_stored_login_when_env_enabled(self, client, mock_db, mock_redis, monkeypatch):
+        monkeypatch.setenv("BOT_MEET_AUTHENTICATED_DEFAULT", "true")
+        bot_config = await self._post_bot(client, mock_db, {
+            "platform": "google_meet",
+            "native_meeting_id": "abc-defg-hij",
+        })
+        assert bot_config["authenticated"] is True
+        assert bot_config["userdataS3Path"].startswith("users/")
+        assert bot_config["userdataS3Path"].endswith("/browser-userdata")
+
+    @pytest.mark.asyncio
+    async def test_explicit_authenticated_false_is_respected_when_env_enabled(self, client, mock_db, mock_redis, monkeypatch):
+        monkeypatch.setenv("BOT_MEET_AUTHENTICATED_DEFAULT", "true")
+        bot_config = await self._post_bot(client, mock_db, {
+            "platform": "google_meet",
+            "native_meeting_id": "abc-defg-hij",
+            "authenticated": False,
+        })
+        assert "authenticated" not in bot_config
+        assert "userdataS3Path" not in bot_config
+
+    @pytest.mark.asyncio
+    async def test_manual_join_stays_guest_when_env_disabled(self, client, mock_db, mock_redis, monkeypatch):
+        monkeypatch.delenv("BOT_MEET_AUTHENTICATED_DEFAULT", raising=False)
+        bot_config = await self._post_bot(client, mock_db, {
+            "platform": "google_meet",
+            "native_meeting_id": "abc-defg-hij",
+        })
+        assert "authenticated" not in bot_config
+        assert "userdataS3Path" not in bot_config
+
+    @pytest.mark.asyncio
+    async def test_explicit_authenticated_true_works_without_env(self, client, mock_db, mock_redis, monkeypatch):
+        monkeypatch.delenv("BOT_MEET_AUTHENTICATED_DEFAULT", raising=False)
+        bot_config = await self._post_bot(client, mock_db, {
+            "platform": "google_meet",
+            "native_meeting_id": "abc-defg-hij",
+            "authenticated": True,
+        })
+        assert bot_config["authenticated"] is True
+
+    @pytest.mark.asyncio
+    async def test_non_google_meet_platform_is_not_defaulted(self, client, mock_db, mock_redis, monkeypatch):
+        monkeypatch.setenv("BOT_MEET_AUTHENTICATED_DEFAULT", "true")
+        bot_config = await self._post_bot(client, mock_db, {
+            "platform": "teams",
+            "native_meeting_id": "1234567890123",
+            "passcode": "abc123",
+        })
+        assert "authenticated" not in bot_config

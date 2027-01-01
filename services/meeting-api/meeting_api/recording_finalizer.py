@@ -43,7 +43,8 @@ import logging
 import os
 import struct
 import uuid
-from typing import Any, List, Optional, Tuple
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator, List, Optional, Tuple
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -55,6 +56,9 @@ from .storage import StorageClient, create_storage_client
 from .video_mux import mux_recording_video
 
 logger = logging.getLogger("meeting_api.recording_finalizer")
+
+MASTER_LOCK_TTL_SECONDS = 900
+MASTER_LOCK_RENEW_SECONDS = 300
 
 
 # ---------------------------------------------------------------------------
@@ -304,6 +308,8 @@ def _inject_webm_duration_file(src_path: str) -> str:
     with tempfile.NamedTemporaryFile(suffix=".webm", delete=False) as dst_fh:
         dst_path = dst_fh.name
 
+    # A stream copy, so it is bound by disk speed: allow 4 MiB/s at worst.
+    timeout = max(120, os.path.getsize(src_path) // (4 * 1024 * 1024))
     try:
         proc = subprocess.run(
             [
@@ -315,7 +321,7 @@ def _inject_webm_duration_file(src_path: str) -> str:
                 dst_path,
             ],
             capture_output=True,
-            timeout=120,
+            timeout=timeout,
             check=False,
         )
         if proc.returncode != 0:
@@ -345,7 +351,7 @@ def _inject_webm_duration_file(src_path: str) -> str:
             pass
         return src_path
     except subprocess.TimeoutExpired:
-        logger.warning("[FINALIZER] webm.duration_inject.timeout (>120s) — falling back (#302)")
+        logger.warning("[FINALIZER] webm.duration_inject.timeout (>%ss) — falling back (#302)", timeout)
         try:
             os.remove(dst_path)
         except OSError:
@@ -833,21 +839,16 @@ async def finalize_recording_master(meeting_id: int, db: AsyncSession) -> None:
         await db.rollback()
 
 
-async def finalize_recording_master_job(meeting_id: int) -> None:
-    """Background-task wrapper around finalize_recording_master (ST-13).
+@asynccontextmanager
+async def master_finalize_lock(meeting_id: int) -> AsyncIterator[bool]:
+    """Claim the master assembly of one meeting; yields False when it is taken.
 
-    bot_exit_callback registers this instead of awaiting the finalizer
-    inline: the exit callback's caller (runtime-api) times out at 10s and
-    re-sends forever until it sees a 2xx, so no storage/ffmpeg I/O may sit
-    in the response path.
+    `finalizer:master:<meeting_id>` SET NX EX 900, renewed while the body runs: a
+    day-long recording takes longer than the TTL to download and upload again.
 
-    - Idempotency: `finalizer:master:<meeting_id>` SET NX EX 900. If the
-      lock is already held, another run owns this meeting → return.
-    - fail-open: no Redis / Redis error → run without the lock. Being unable
-      to lock must not leave playback permanently unavailable; the master
-      HEAD check in the finalizer itself is the lower guard.
-    - Never raises: BackgroundTasks has no error channel and
-      `_sweep_unfinalized_recordings` is the durable retry path.
+    fail-open: no Redis / Redis error → yields True without a lock. Being unable
+    to lock must not leave playback permanently unavailable; the master HEAD
+    check in the finalizer itself is the lower guard.
     """
     from .meetings import get_redis
 
@@ -855,6 +856,25 @@ async def finalize_recording_master_job(meeting_id: int) -> None:
     lock_token = uuid.uuid4().hex
     redis_client = get_redis()
     lock_held = False
+
+    async def owns_lock() -> bool:
+        current = await redis_client.get(lock_key)
+        if isinstance(current, (bytes, bytearray)):
+            current = current.decode("utf-8", errors="replace")
+        return current == lock_token
+
+    async def renew() -> None:
+        while True:
+            await asyncio.sleep(MASTER_LOCK_RENEW_SECONDS)
+            try:
+                if not await owns_lock():
+                    return
+                await redis_client.expire(lock_key, MASTER_LOCK_TTL_SECONDS)
+            except Exception as renew_err:
+                logger.warning(
+                    "[FINALIZER] meeting_id=%s — lock renewal failed. error_class=%s error=%s",
+                    meeting_id, type(renew_err).__name__, str(renew_err)[:200],
+                )
 
     if redis_client is None:
         logger.warning(
@@ -864,43 +884,29 @@ async def finalize_recording_master_job(meeting_id: int) -> None:
         )
     else:
         try:
-            acquired = await redis_client.set(lock_key, lock_token, nx=True, ex=900)
+            lock_held = bool(await redis_client.set(
+                lock_key, lock_token, nx=True, ex=MASTER_LOCK_TTL_SECONDS,
+            ))
         except Exception as lock_err:
             logger.warning(
                 "[FINALIZER] meeting_id=%s — Redis lock acquisition failed; "
                 "finalizing without lock (fail-open). error_class=%s error=%s",
                 meeting_id, type(lock_err).__name__, str(lock_err)[:200],
             )
-            redis_client = None
         else:
-            if not acquired:
-                logger.info(
-                    "[FINALIZER] meeting_id=%s — master finalize already in "
-                    "progress (lock held); skipping duplicate job",
-                    meeting_id,
-                )
+            if not lock_held:
+                yield False
                 return
-            lock_held = True
 
+    renewal = asyncio.create_task(renew()) if lock_held else None
     try:
-        from .database import async_session_local
-
-        async with async_session_local() as db:
-            await finalize_recording_master(meeting_id, db)
-    except Exception as err:
-        logger.error(
-            "[FINALIZER] meeting_id=%s — background master finalize failed; "
-            "the unfinalized-recordings sweep will retry. error_class=%s error=%s",
-            meeting_id, type(err).__name__, str(err)[:200],
-            exc_info=True,
-        )
+        yield True
     finally:
-        if lock_held and redis_client is not None:
+        if renewal is not None:
+            renewal.cancel()
+            await asyncio.gather(renewal, return_exceptions=True)
             try:
-                current = await redis_client.get(lock_key)
-                if isinstance(current, (bytes, bytearray)):
-                    current = current.decode("utf-8", errors="replace")
-                if current == lock_token:
+                if await owns_lock():
                     await redis_client.delete(lock_key)
             except Exception as unlock_err:
                 logger.warning(
@@ -908,6 +914,40 @@ async def finalize_recording_master_job(meeting_id: int) -> None:
                     "expire it). error_class=%s error=%s",
                     meeting_id, type(unlock_err).__name__, str(unlock_err)[:200],
                 )
+
+
+async def finalize_recording_master_job(meeting_id: int) -> None:
+    """Background-task wrapper around finalize_recording_master (ST-13).
+
+    bot_exit_callback registers this instead of awaiting the finalizer
+    inline: the exit callback's caller (runtime-api) times out at 10s and
+    re-sends forever until it sees a 2xx, so no storage/ffmpeg I/O may sit
+    in the response path.
+
+    - Idempotency: master_finalize_lock. If another run owns this meeting → return.
+    - Never raises: BackgroundTasks has no error channel and
+      `_sweep_unfinalized_recordings` is the durable retry path.
+    """
+    try:
+        from .database import async_session_local
+
+        async with master_finalize_lock(meeting_id) as acquired:
+            if not acquired:
+                logger.info(
+                    "[FINALIZER] meeting_id=%s — master finalize already in "
+                    "progress (lock held); skipping duplicate job",
+                    meeting_id,
+                )
+                return
+            async with async_session_local() as db:
+                await finalize_recording_master(meeting_id, db)
+    except Exception as err:
+        logger.error(
+            "[FINALIZER] meeting_id=%s — background master finalize failed; "
+            "the unfinalized-recordings sweep will retry. error_class=%s error=%s",
+            meeting_id, type(err).__name__, str(err)[:200],
+            exc_info=True,
+        )
 
 
 def _now_iso() -> str:

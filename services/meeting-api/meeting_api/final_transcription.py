@@ -6,11 +6,16 @@ only after the new transcript has succeeded.
 """
 from __future__ import annotations
 
+import array
 import asyncio
+import bisect
 import json
 import logging
+import math
 import os
+import re
 import subprocess
+import sys
 import tempfile
 import hashlib
 import uuid
@@ -30,7 +35,8 @@ from .media_types import is_lane_media_type
 from .models import MediaFile, Meeting, Recording, Transcription
 from .schemas import MeetingStatus
 from .storage import create_storage_client
-from .drive_export import queue_drive_export_if_needed
+from .drive_export import queue_drive_export_if_needed, requeue_drive_export
+from .meeting_minutes import final_package_enabled
 
 logger = logging.getLogger("meeting_api.final_transcription")
 
@@ -70,6 +76,41 @@ LANE_SHARED_MIC_MIN_CLUSTER_TOKENS = int(float(
     os.getenv("LANE_SHARED_MIC_MIN_CLUSTER_TOKENS", "5")
 ))
 
+# The transcription service takes at most three hours of audio per request, and a
+# request must finish within DEFERRED_TRANSCRIPTION_TIMEOUT_SECONDS. Longer
+# recordings are sent in parts of about FINAL_TRANSCRIPTION_PART_SECONDS: an hour of
+# audio was measured to take 4 to 7 minutes.
+FINAL_TRANSCRIPTION_MAX_REQUEST_SECONDS = float(
+    os.getenv("FINAL_TRANSCRIPTION_MAX_REQUEST_SECONDS", str(3 * 3600))
+)
+FINAL_TRANSCRIPTION_PART_SECONDS = float(
+    os.getenv("FINAL_TRANSCRIPTION_PART_SECONDS", str(3600))
+)
+# A part boundary moves to the quietest moment this close to the planned cut.
+PART_CUT_SEARCH_SECONDS = 30.0
+PART_CUT_WINDOW_SECONDS = 0.5
+# Finished parts are kept this long so that a failed run does not resend them.
+PART_RESULT_TTL_SECONDS = 7 * 86400
+# One request that failed after reaching the provider is never repeated on its own: it
+# may have been billed. A run in parts repeats only the failed part, so it may.
+PARTS_MAX_ATTEMPTS = 5
+
+# The provider writes made-up conversations for audio in which nobody talks: before people
+# arrive, and in the ten minutes the bot waits after they have left. Such text is dropped.
+# Levels are the RMS of 100 ms frames of 16-bit audio. Measured on the recordings of
+# 2026-10 to 2026-12: a normal voice exceeds 1000, but real remarks go down to about 20.
+SILENCE_MAX_LEVEL = 150.0
+# Between remarks only digital silence counts, so that a faint voice is never taken for it.
+DIGITAL_SILENCE_MAX_LEVEL = 5.0
+SILENCE_MIN_SECONDS = 60.0
+# At either end of a recording a short noise (somebody joins, leaves, coughs) does not end
+# the silence, provided it goes on for at least SILENCE_PIECE_SECONDS.
+SILENCE_NOISE_SECONDS = 2.0
+SILENCE_PIECE_SECONDS = 20.0
+# Provider timestamps are whole seconds and drift a little.
+SILENCE_EDGE_SECONDS = 3.0
+FASTEST_SPEECH_CHARS_PER_SECOND = 15.0
+
 RUN_LEASE_SECONDS = int(os.getenv("FINAL_TRANSCRIPTION_RUN_LEASE_SECONDS", "2100"))
 RUN_HEARTBEAT_SECONDS = int(os.getenv("FINAL_TRANSCRIPTION_HEARTBEAT_SECONDS", "60"))
 
@@ -88,31 +129,47 @@ def _is_gemini_requested() -> bool:
     return _requested_model().lower().startswith("gemini-")
 
 
+def _gemini_package_requested() -> bool:
+    return final_package_enabled() and _is_gemini_requested()
+
+
 def _lease_expires_at() -> str:
     return (datetime.utcnow() + timedelta(seconds=RUN_LEASE_SECONDS)).isoformat()
 
 
-async def _heartbeat_run_lease(meeting_id: int, run_id: str) -> None:
+async def _extend_run_lease(meeting_id: int, run_id: str) -> bool:
+    """Extend the lease; False when this run no longer owns the meeting."""
     from .database import async_session_local
 
+    async with async_session_local() as heartbeat_db:
+        meeting = (await heartbeat_db.execute(
+            select(Meeting).where(Meeting.id == meeting_id).with_for_update()
+        )).scalars().first()
+        if meeting is None:
+            return False
+        state = dict(_meeting_data(meeting).get("final_transcription") or {})
+        if state.get("run_id") != run_id or state.get("status") != "running":
+            return False
+        _set_final_transcription_state(
+            meeting,
+            lease_expires_at=_lease_expires_at(),
+            heartbeat_at=_utcnow_iso(),
+            updated_at=_utcnow_iso(),
+        )
+        await heartbeat_db.commit()
+        return True
+
+
+async def _heartbeat_run_lease(meeting_id: int, run_id: str) -> None:
     while True:
         await asyncio.sleep(RUN_HEARTBEAT_SECONDS)
-        async with async_session_local() as heartbeat_db:
-            meeting = (await heartbeat_db.execute(
-                select(Meeting).where(Meeting.id == meeting_id).with_for_update()
-            )).scalars().first()
-            if meeting is None:
+        try:
+            if not await _extend_run_lease(meeting_id, run_id):
                 return
-            state = dict(_meeting_data(meeting).get("final_transcription") or {})
-            if state.get("run_id") != run_id or state.get("status") != "running":
-                return
-            _set_final_transcription_state(
-                meeting,
-                lease_expires_at=_lease_expires_at(),
-                heartbeat_at=_utcnow_iso(),
-                updated_at=_utcnow_iso(),
-            )
-            await heartbeat_db.commit()
+        except Exception as exc:
+            # One database hiccup must not end the lease of a run that takes hours:
+            # the sweep would start a second one and pay for the same audio twice.
+            logger.warning("Lease of the transcription run for meeting %s not extended: %s", meeting_id, exc)
 
 
 def _bounded_lane_cluster(lane_key: str, cluster: Optional[str] = None) -> str:
@@ -775,21 +832,47 @@ def _speaking_ranges(speaker_events: List[Dict[str, Any]]) -> List[tuple]:
     return ranges
 
 
+class _SpeakingRanges:
+    """Speaking ranges that can be looked up by time.
+
+    A day-long meeting has ~80,000 ranges and ~8,000 segments; comparing all of
+    them with each other blocks the event loop for minutes. The ranges of one name
+    never overlap each other, so both their starts and their ends are sorted.
+    """
+
+    def __init__(self, speaker_events: List[Dict[str, Any]]):
+        self._by_name: Dict[str, List[tuple]] = {}
+        for index, (name, start, end) in enumerate(_speaking_ranges(speaker_events)):
+            self._by_name.setdefault(name, []).append((index, name, start, end))
+        self._ends = {
+            name: [entry[3] for entry in entries] for name, entries in self._by_name.items()
+        }
+
+    def overlapping(self, start: float, end: float) -> List[tuple]:
+        """(name, start, end) of every range that overlaps, in the original order."""
+        found: List[tuple] = []
+        for name, entries in self._by_name.items():
+            for position in range(bisect.bisect_right(self._ends[name], start), len(entries)):
+                if entries[position][2] >= end:
+                    break
+                found.append(entries[position])
+        found.sort()
+        return [entry[1:] for entry in found]
+
+
 def map_speakers_to_segments(
     speaker_events: List[Dict[str, Any]],
     segments: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
     """Map speaker names to transcription segments using speaking ranges."""
-    ranges = _speaking_ranges(speaker_events)
+    ranges = _SpeakingRanges(speaker_events)
 
     for seg in segments:
         best_speaker = "Unknown"
         best_overlap = 0.0
-        for speaker, range_start, range_end in ranges:
-            overlap = max(
-                0.0,
-                min(float(seg["end"]), range_end) - max(float(seg["start"]), range_start),
-            )
+        start, end = float(seg["start"]), float(seg["end"])
+        for speaker, range_start, range_end in ranges.overlapping(start, end):
+            overlap = max(0.0, min(end, range_end) - max(start, range_start))
             if overlap > best_overlap:
                 best_overlap = overlap
                 best_speaker = speaker
@@ -819,7 +902,7 @@ def name_clusters_by_dom_vote(
     resolve deterministically by name ascending.
     """
     ratio = SPEAKER_CLUSTER_MIN_OVERLAP_RATIO if min_overlap_ratio is None else min_overlap_ratio
-    ranges = _speaking_ranges(speaker_events or [])
+    ranges = _SpeakingRanges(speaker_events or [])
 
     totals: Dict[str, float] = {}
     votes: Dict[str, Dict[str, float]] = {}
@@ -833,7 +916,7 @@ def name_clusters_by_dom_vote(
         except (KeyError, TypeError, ValueError):
             continue
         totals[cluster] = totals.get(cluster, 0.0) + max(0.0, end - start)
-        for name, range_start, range_end in ranges:
+        for name, range_start, range_end in ranges.overlapping(start, end):
             overlap = max(0.0, min(end, range_end) - max(start, range_start))
             if overlap > 0:
                 cluster_votes = votes.setdefault(cluster, {})
@@ -923,7 +1006,11 @@ def _convert_audio_to_wav(src_path: str, media_format: str) -> tuple[str, str]:
         except OSError:
             input_size = 0
         result = subprocess.run(
-            ["ffmpeg", "-i", src_path, "-ar", "16000", "-ac", "1", "-f", "wav", dst_path, "-y"],
+            # A recording has small gaps, and a lost chunk leaves a 30 s one. Without
+            # async=1 they are squeezed out: measured 1.3 s in 49 minutes, so after a day
+            # the text would be far off the clock that speaker names are matched on.
+            ["ffmpeg", "-i", src_path, "-af", "aresample=async=1",
+             "-ar", "16000", "-ac", "1", "-f", "wav", dst_path, "-y"],
             capture_output=True,
             timeout=_ffmpeg_timeout_seconds(input_size),
         )
@@ -1025,6 +1112,295 @@ async def _call_transcription_service(
                 "Transcription provider result is unknown",
                 code="unknown_manual_reconcile",
             ) from exc
+
+
+def _quietest_frame(wav_file: wave.Wave_read, target_frame: int) -> int:
+    """Frame near `target_frame` in the middle of the quietest short window."""
+    rate = wav_file.getframerate()
+    reach = int(PART_CUT_SEARCH_SECONDS * rate)
+    window = max(1, int(PART_CUT_WINDOW_SECONDS * rate))
+    first = max(0, target_frame - reach)
+    wav_file.setpos(first)
+    samples = array.array("h")
+    samples.frombytes(wav_file.readframes(2 * reach))
+    if sys.byteorder == "big":
+        samples.byteswap()
+    best_frame, best_key = target_frame, None
+    for offset in range(0, len(samples) - window + 1, max(1, window // 5)):
+        # Every 16th sample is enough to tell speech from a pause.
+        loudness = sum(abs(value) for value in samples[offset:offset + window:16])
+        middle = first + offset + window // 2
+        key = (loudness, abs(middle - target_frame))
+        if best_key is None or key < best_key:
+            best_frame, best_key = middle, key
+    return best_frame
+
+
+def _plan_audio_parts(audio_path: str, media_format: str) -> List[tuple[int, int]]:
+    """Frame ranges to send separately; empty when one request is enough.
+
+    Parts do not overlap: each boundary sits in a pause, so nothing is said twice.
+    """
+    duration = _audio_duration_seconds(audio_path, media_format)
+    if duration is None or duration <= FINAL_TRANSCRIPTION_MAX_REQUEST_SECONDS:
+        return []
+    with wave.open(audio_path, "rb") as wav_file:
+        if wav_file.getsampwidth() != 2 or wav_file.getnchannels() != 1:
+            raise HTTPException(status_code=500, detail="Long recordings must be 16-bit mono WAV")
+        total = wav_file.getnframes()
+        count = math.ceil(duration / FINAL_TRANSCRIPTION_PART_SECONDS)
+        cuts = [_quietest_frame(wav_file, total * number // count) for number in range(1, count)]
+    return list(zip([0, *cuts], [*cuts, total]))
+
+
+def _loudness(audio_path: str) -> tuple[Any, float]:
+    """RMS level of every 100 ms of a 16-bit WAV, and its duration in seconds."""
+    import numpy as np
+
+    levels = [np.zeros(0)]
+    with wave.open(audio_path, "rb") as wav_file:
+        if wav_file.getsampwidth() != 2:
+            raise ValueError("not 16-bit audio")
+        step = wav_file.getframerate() // 10
+        width = step * wav_file.getnchannels()
+        duration = wav_file.getnframes() / wav_file.getframerate()
+        # One minute at a time: a day of audio must not be held in memory.
+        while raw := wav_file.readframes(step * 600):
+            samples = np.frombuffer(raw, dtype="<i2").astype(np.float32)
+            samples = np.pad(samples, (0, -len(samples) % width))
+            levels.append(np.sqrt(np.mean(np.square(samples.reshape(-1, width)), axis=1)))
+    return np.concatenate(levels), duration
+
+
+def _quiet_runs(level: Any, limit: float, min_seconds: float) -> List[tuple[int, int]]:
+    """Frame ranges of at least `min_seconds` in which `level` never exceeds `limit`."""
+    import numpy as np
+
+    edges = np.concatenate(([-1], np.flatnonzero(level > limit), [len(level)]))
+    return [
+        (int(edges[gap]) + 1, int(edges[gap + 1]))
+        for gap in np.flatnonzero(np.diff(edges) - 1 >= max(1, min_seconds * 10))
+    ]
+
+
+def _silence_from_the_start(runs: List[tuple[int, int]]) -> List[tuple[int, int]]:
+    """The first of `runs`, as long as nothing but short noises lies before and between them."""
+    taken, reached = [], 0
+    for first, end in runs:
+        if first - reached > SILENCE_NOISE_SECONDS * 10:
+            break
+        taken.append((first, end))
+        reached = end
+    return taken if sum(end - first for first, end in taken) >= SILENCE_MIN_SECONDS * 10 else []
+
+
+def _silent_ranges(audio_path: str, media_format: str) -> List[tuple[float, float]]:
+    """(start, end) seconds in which nobody talks; empty when that cannot be measured.
+
+    A recording without any audible sound is one such range, however short it is.
+    """
+    if (media_format or "").lower() != "wav":
+        return []
+    try:
+        level, duration = _loudness(audio_path)
+    except Exception as exc:
+        logger.warning("Could not measure the loudness of a recording: %s", exc)
+        return []
+    total = len(level)
+    if not total:
+        return []
+    if level.max() <= SILENCE_MAX_LEVEL:
+        return [(0.0, duration)]
+    runs = _quiet_runs(level, SILENCE_MAX_LEVEL, SILENCE_PIECE_SECONDS)
+    mirrored = [(total - end, total - first) for first, end in reversed(runs)]
+    silent = set(_silence_from_the_start(runs))
+    silent.update((total - end, total - first) for first, end in _silence_from_the_start(mirrored))
+    silent.update(
+        (first, end)
+        for first, end in _quiet_runs(level, DIGITAL_SILENCE_MAX_LEVEL, SILENCE_MIN_SECONDS)
+        if not any(outer_first <= first and end <= outer_end for outer_first, outer_end in silent)
+    )
+    return [(first / 10, min(end / 10, duration)) for first, end in sorted(silent)]
+
+
+def _is_silent(silent_ranges: List[tuple[float, float]], start: float, end: float) -> bool:
+    return any(first <= start and end <= last for first, last in silent_ranges)
+
+
+def _written_for_silence(
+    segment: Dict[str, Any],
+    silent_ranges: List[tuple[float, float]],
+    duration: float,
+) -> bool:
+    """Whether the segment's text cannot have been said, as nothing is audible there."""
+    try:
+        start, end = float(segment["start"]), float(segment["end"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    for first, last in silent_ranges:
+        # No speech can have drifted in from beyond either end of the recording.
+        if (first <= 0 or start >= first + SILENCE_EDGE_SECONDS) and (
+            last >= duration or end <= last - SILENCE_EDGE_SECONDS
+        ) and start <= last and end >= first:
+            return True
+    silence = sum(max(0.0, min(end, last) - max(start, first)) for first, last in silent_ranges)
+    if silence <= (end - start) / 2:
+        return False
+    # Mostly silent but reaching into something audible: keep what can be said in that time.
+    audible = (end - start) - silence + SILENCE_EDGE_SECONDS
+    return len(str(segment.get("text") or "").strip()) > audible * FASTEST_SPEECH_CHARS_PER_SECOND
+
+
+def _drop_text_written_for_silence(
+    tx_result: Dict[str, Any],
+    silent_ranges: List[tuple[float, float]],
+    duration: Optional[float],
+) -> tuple[Dict[str, Any], int]:
+    """The result without invented segments, and how many were dropped."""
+    segments = tx_result.get("segments") or []
+    if not silent_ranges or duration is None:
+        return tx_result, 0
+    kept = [seg for seg in segments if not _written_for_silence(seg, silent_ranges, duration)]
+    if len(kept) == len(segments):
+        return tx_result, 0
+    # `text` repeats every segment and would bring the dropped ones back.
+    return {**tx_result, "segments": kept, "text": ""}, len(segments) - len(kept)
+
+
+def _write_audio_part(audio_path: str, dest_path: str, first_frame: int, end_frame: int) -> None:
+    with wave.open(audio_path, "rb") as source, wave.open(dest_path, "wb") as target:
+        target.setnchannels(source.getnchannels())
+        target.setsampwidth(source.getsampwidth())
+        target.setframerate(source.getframerate())
+        source.setpos(first_frame)
+        left = end_frame - first_frame
+        while left > 0:
+            frames = source.readframes(min(left, 1 << 19))
+            if not frames:
+                break
+            target.writeframes(frames)
+            left -= len(frames) // (source.getsampwidth() * source.getnchannels())
+
+
+async def _load_part_result(key: str) -> Optional[Dict[str, Any]]:
+    from .meetings import get_redis
+
+    try:
+        redis_client = get_redis()
+        raw = await redis_client.get(key) if redis_client else None
+        return json.loads(raw) if raw else None
+    except Exception as exc:
+        logger.warning("Could not read a finished transcription part: %s", exc)
+        return None
+
+
+async def _save_part_result(key: str, result: Dict[str, Any]) -> None:
+    from .meetings import get_redis
+
+    try:
+        redis_client = get_redis()
+        if redis_client:
+            await redis_client.set(key, json.dumps(result, ensure_ascii=False), ex=PART_RESULT_TTL_SECONDS)
+    except Exception as exc:
+        # Only costs a resend if a later part fails.
+        logger.warning("Could not keep a finished transcription part: %s", exc)
+
+
+async def _delete_part_results(keys: List[str]) -> None:
+    from .meetings import get_redis
+
+    try:
+        redis_client = get_redis()
+        if redis_client and keys:
+            await redis_client.delete(*keys)
+    except Exception as exc:
+        logger.warning("Could not delete finished transcription parts: %s", exc)
+
+
+_UNIQUE_CLUSTER_RE = re.compile(r"[gx]:[0-9a-f]{8}:")
+
+
+def _merge_part_results(
+    results: List[tuple[float, float, Dict[str, Any]]],
+) -> Dict[str, Any]:
+    """Join (offset, duration, result) of every part into one meeting-wide result."""
+    segments: List[Dict[str, Any]] = []
+    language = None
+    for number, (offset, duration, result) in enumerate(results, start=1):
+        detected = result.get("language")
+        if detected and detected != "und" and language is None:
+            language = detected
+        part_segments = result.get("segments") or []
+        if not part_segments and str(result.get("text") or "").strip():
+            part_segments = [{"start": 0.0, "end": duration, "text": result["text"]}]
+        for segment in part_segments:
+            if "start" not in segment or "end" not in segment:
+                continue
+            merged = dict(segment)
+            merged["start"] = float(segment["start"]) + offset
+            merged["end"] = float(segment["end"]) + offset
+            # A label such as "1" is a different person in every part. Gemini labels
+            # are unique already, and clients recognize them by their exact form.
+            label = segment.get("speaker")
+            if label not in (None, "") and not _UNIQUE_CLUSTER_RE.match(str(label)):
+                merged["speaker"] = f"p{number}:{label}"
+            segments.append(merged)
+    return {"segments": segments, "language": language or "und"}
+
+
+async def _transcribe_master(
+    audio_path: str,
+    media_format: str,
+    parts: List[tuple[int, int]],
+    *,
+    meeting_id: int,
+    run_id: str,
+    source_path: str,
+    language: Optional[str],
+    prompt: Optional[str],
+    silent_ranges: List[tuple[float, float]] = (),
+) -> tuple[Dict[str, Any], List[str]]:
+    """Transcribe the whole recording, in `parts` when it is too long for one request.
+
+    Parts in which nobody talks are not sent. Returns the result and the keys of kept part results. The caller deletes those
+    once the transcript is stored.
+    """
+    # Existing callers and tests rely on `prompt` being absent when there is none.
+    options: Dict[str, Any] = {"language": language, **({"prompt": prompt} if prompt else {})}
+    if not parts:
+        return await _call_transcription_service(audio_path, media_format, **options), []
+
+    with wave.open(audio_path, "rb") as wav_file:
+        rate = float(wav_file.getframerate())
+    part_path = f"{audio_path}.part.wav"
+    keys: List[str] = []
+    results: List[tuple[float, float, Dict[str, Any]]] = []
+    for number, (first, end) in enumerate(parts, start=1):
+        if _is_silent(silent_ranges, first / rate, end / rate):
+            logger.info(
+                "Deferred transcription part %d/%d for meeting %s is silent, not sent",
+                number, len(parts), meeting_id,
+            )
+            continue
+        identity = json.dumps([source_path, _requested_model(), language, prompt, first, end])
+        key = f"final_transcription_part:{meeting_id}:{hashlib.sha256(identity.encode()).hexdigest()}"
+        keys.append(key)
+        result = await _load_part_result(key)
+        reused = result is not None
+        if result is None:
+            # Another run may have taken over; do not pay for the same audio twice.
+            if not await _extend_run_lease(meeting_id, run_id):
+                raise HTTPException(status_code=409, detail="Deferred transcription run lost its lease")
+            await asyncio.to_thread(_write_audio_part, audio_path, part_path, first, end)
+            result = await _call_transcription_service(part_path, "wav", **options)
+            await _save_part_result(key, result)
+        logger.info(
+            "Deferred transcription part %d/%d for meeting %s: %.0fs-%.0fs, segments=%d reused=%s",
+            number, len(parts), meeting_id, first / rate, end / rate,
+            len(result.get("segments") or []), reused,
+        )
+        results.append((first / rate, (end - first) / rate, result))
+    return _merge_part_results(results), keys
 
 
 def _parse_segments(
@@ -1225,6 +1601,19 @@ async def _skip_no_speaker_events(
     )
 
 
+async def _reload_run(meeting: Meeting, db: AsyncSession, run_id: str) -> None:
+    """Re-read the meeting before recording a failure.
+
+    The run may have taken hours. Writing back the data read at its start would undo
+    everything saved since, and a newer run must not be marked as failed.
+    """
+    await db.rollback()
+    await db.refresh(meeting, with_for_update=True)
+    if dict(_meeting_data(meeting).get("final_transcription") or {}).get("run_id") != run_id:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="Deferred transcription run lost its lease")
+
+
 async def run_deferred_transcription(
     meeting_id: int,
     db: AsyncSession,
@@ -1264,7 +1653,11 @@ async def run_deferred_transcription(
             lease = datetime.min
         if lease > datetime.utcnow():
             raise HTTPException(status_code=409, detail="Deferred transcription is already running")
-        if current_state.get("provider_started_at") and _is_gemini_requested():
+        if (
+            current_state.get("provider_started_at")
+            and _is_gemini_requested()
+            and not current_state.get("resumable")
+        ):
             _set_final_transcription_state(
                 meeting,
                 status="unknown_manual_reconcile",
@@ -1291,6 +1684,7 @@ async def run_deferred_transcription(
     if (
         mode == "replace"
         and not force
+        and not _gemini_package_requested()
         and existing_count > 0
         and not speaker_events
         # Lane masters carry their own identity (lane_label), so the
@@ -1391,6 +1785,12 @@ async def run_deferred_transcription(
     lane_used = False
     lane_fallback_reason: Optional[str] = None
     shared_mic_lane_keys: List[str] = []
+    part_result_keys: List[str] = []
+    nobody_talks = False
+    silent_text_dropped = 0
+    resumable = False
+    sent_to_provider = False
+    lane_sources: List[LaneTranscriptionSource] = []
     try:
         meeting_data = _meeting_data(meeting)
         speaker_events = meeting_data.get("speaker_events", [])
@@ -1400,7 +1800,6 @@ async def run_deferred_transcription(
         segments: List[Dict[str, Any]] = []
         detected_language = resolved_language or "unknown"
 
-        lane_sources: List[LaneTranscriptionSource] = []
         try:
             # BUG-012/BUG-023 — restrict lanes to the SAME recording/session
             # as the chosen mixed source; lanes from a different bot session
@@ -1454,6 +1853,7 @@ async def run_deferred_transcription(
                 # check cannot catch.
                 mode == "replace"
                 and not force
+                and not _gemini_package_requested()
                 and not speaker_events
                 and await _has_meaningful_existing_speakers(db, meeting_id)
             ):
@@ -1475,12 +1875,22 @@ async def run_deferred_transcription(
                     source.media_format,
                 )
                 fallback_duration = _audio_duration_seconds(audio_path, media_format)
-                logger.info(
-                    "Calling deferred transcription service for meeting %s with language=%s",
-                    meeting_id,
-                    resolved_language,
-                )
-                if _is_gemini_requested():
+                parts = await asyncio.to_thread(_plan_audio_parts, audio_path, media_format)
+                resumable = bool(parts)
+                silent_ranges = await asyncio.to_thread(_silent_ranges, audio_path, media_format)
+                nobody_talks = _is_silent(silent_ranges, 0.0, fallback_duration or 0.0)
+                if nobody_talks:
+                    logger.info(
+                        "Nobody talks in the recording of meeting %s, not sent for transcription",
+                        meeting_id,
+                    )
+                else:
+                    logger.info(
+                        "Calling deferred transcription service for meeting %s with language=%s",
+                        meeting_id,
+                        resolved_language,
+                    )
+                if not nobody_talks and _is_gemini_requested():
                     locked = (await db.execute(
                         select(Meeting).where(Meeting.id == meeting_id).with_for_update().execution_options(populate_existing=True)
                     )).scalars().first()
@@ -1491,21 +1901,32 @@ async def run_deferred_transcription(
                         meeting,
                         provider_started_at=_utcnow_iso(),
                         updated_at=_utcnow_iso(),
+                        resumable=resumable,
                     )
                     await db.commit()
-                if dictionary_prompt:
-                    tx_result = await _call_transcription_service(
+                if nobody_talks:
+                    tx_result = {"segments": [], "language": detected_language}
+                else:
+                    sent_to_provider = True
+                    tx_result, part_result_keys = await _transcribe_master(
                         audio_path,
                         media_format,
+                        parts,
+                        meeting_id=meeting_id,
+                        run_id=run_id,
+                        source_path=source.storage_path,
                         language=resolved_language,
                         prompt=dictionary_prompt,
+                        silent_ranges=silent_ranges,
                     )
-                else:
-                    tx_result = await _call_transcription_service(
-                        audio_path,
-                        media_format,
-                        language=resolved_language,
-                    )
+            tx_result, silent_text_dropped = _drop_text_written_for_silence(
+                tx_result, silent_ranges, fallback_duration,
+            )
+            if silent_text_dropped:
+                logger.warning(
+                    "Dropped %d segment(s) written for silent audio in meeting %s",
+                    silent_text_dropped, meeting_id,
+                )
             segments, detected_language = _parse_segments(
                 tx_result,
                 language=resolved_language,
@@ -1513,21 +1934,28 @@ async def run_deferred_transcription(
                 fallback_duration=fallback_duration,
             )
     except HTTPException as exc:
+        # First of all: if recording the failure fails too, the lease must run out so
+        # that the sweep picks the meeting up again.
+        heartbeat_task.cancel()
+        await asyncio.gather(heartbeat_task, return_exceptions=True)
         unknown = isinstance(exc, ProviderTranscriptionError) and exc.code == "unknown_manual_reconcile"
         gemini_admission_timeout = (
             _is_gemini_requested()
             and isinstance(exc, ProviderTranscriptionError)
             and exc.code == "admission_timeout"
         )
+        # Fetching or converting the audio failed: nothing was sent, nothing was billed.
+        try_again = (resumable or not (sent_to_provider or lane_sources)) and attempts < PARTS_MAX_ATTEMPTS
+        await _reload_run(meeting, db, run_id)
         _set_final_transcription_state(
             meeting,
-            status="unknown_manual_reconcile" if unknown else "failed",
+            status="unknown_manual_reconcile" if unknown and not try_again else "failed",
             failed_at=_utcnow_iso(),
             updated_at=_utcnow_iso(),
             last_error=str(exc.detail),
             retryable=(
                 True
-                if gemini_admission_timeout
+                if gemini_admission_timeout or try_again
                 else False if (_is_gemini_requested() or unknown) else _is_retryable_http_error(exc)
             ),
             error_code=getattr(exc, "code", None),
@@ -1539,17 +1967,20 @@ async def run_deferred_transcription(
         if gemini_admission_timeout:
             _set_final_transcription_state(meeting, provider_started_at=None)
         await db.commit()
-        heartbeat_task.cancel()
-        await asyncio.gather(heartbeat_task, return_exceptions=True)
         raise
     except Exception as exc:
+        heartbeat_task.cancel()
+        await asyncio.gather(heartbeat_task, return_exceptions=True)
+        # Fetching or converting the audio failed: nothing was sent, nothing was billed.
+        try_again = (resumable or not (sent_to_provider or lane_sources)) and attempts < PARTS_MAX_ATTEMPTS
+        await _reload_run(meeting, db, run_id)
         _set_final_transcription_state(
             meeting,
             status="failed",
             failed_at=_utcnow_iso(),
             updated_at=_utcnow_iso(),
             last_error=str(exc),
-            retryable=not _is_gemini_requested(),
+            retryable=try_again or not _is_gemini_requested(),
             error_code="schema_invalid" if _is_gemini_requested() else None,
             source_recording_path=source.storage_path,
             source_recording_backend=source.storage_backend,
@@ -1557,8 +1988,6 @@ async def run_deferred_transcription(
             triggered_by=triggered_by,
         )
         await db.commit()
-        heartbeat_task.cancel()
-        await asyncio.gather(heartbeat_task, return_exceptions=True)
         raise HTTPException(status_code=502, detail=f"Deferred transcription failed: {exc}") from exc
 
     heartbeat_task.cancel()
@@ -1587,16 +2016,18 @@ async def run_deferred_transcription(
             str(seg.get("text", "")).strip() for seg in segments
         )
         if not has_effective_segments and existing_final_count > 0:
+            no_speech = nobody_talks or silent_text_dropped > 0
             _set_final_transcription_state(
                 meeting,
                 status="failed",
                 failed_at=_utcnow_iso(),
                 updated_at=_utcnow_iso(),
                 last_error=(
-                    "transcription provider returned no non-empty segments; "
-                    f"existing {existing_final_count} transcription row(s) preserved"
+                    ("nobody talks in the recording; " if no_speech
+                     else "transcription provider returned no non-empty segments; ")
+                    + f"existing {existing_final_count} transcription row(s) preserved"
                 ),
-                error_code="empty_transcription_result",
+                error_code="no_speech_in_recording" if no_speech else "empty_transcription_result",
                 retryable=not _is_gemini_requested(),
                 segment_count=0,
                 lease_expires_at=None,
@@ -1698,6 +2129,7 @@ async def run_deferred_transcription(
         "source_recording_path": source.storage_path,
         "source_recording_backend": source.storage_backend,
         "segment_count": stored,
+        "silent_text_dropped": silent_text_dropped,
         "replaced_realtime_count": replaced_count,
         "detected_language": detected_language,
         "language": resolved_language,
@@ -1714,8 +2146,12 @@ async def run_deferred_transcription(
     meeting_data["final_transcription_status"] = "succeeded"
     meeting.data = meeting_data
     attributes.flag_modified(meeting, "data")
-    queue_drive_export_if_needed(meeting, triggered_by=triggered_by)
+    if _gemini_package_requested():
+        requeue_drive_export(meeting, triggered_by=triggered_by)
+    else:
+        queue_drive_export_if_needed(meeting, triggered_by=triggered_by)
     await db.commit()
+    await _delete_part_results(part_result_keys)
     if mode == "replace":
         await _publish_transcript_finalized(
             meeting_id,

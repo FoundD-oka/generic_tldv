@@ -567,6 +567,24 @@ class MeetingCreate(BaseModel):
         None,
         description="Optional per-meeting override for transcription processing (true/false)."
     )
+    scheduled_start_time: Optional[datetime] = Field(
+        None,
+        description=(
+            "Optional scheduled start of the meeting (ISO 8601; UTC when no offset is given). "
+            "The recording notice is posted to the meeting chat two minutes after it. "
+            "Without it, or when it cannot be read, the notice is posted right after the bot is admitted."
+        ),
+    )
+
+    @field_validator('scheduled_start_time', mode='wrap')
+    @classmethod
+    def _unreadable_scheduled_start_is_none(cls, v, handler):
+        """It only times the recording notice, so a bad value must not keep the bot out."""
+        try:
+            return handler(v)
+        except ValueError:
+            return None
+
     passcode: Optional[str] = Field(None, description="Optional passcode for the meeting (Teams only)")
     meeting_url: Optional[str] = Field(
         None,

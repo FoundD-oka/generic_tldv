@@ -112,8 +112,8 @@ async def _update_meeting_delivery_status(
         logger.error(f"[retry-worker] Failed to update meeting {meeting_id} delivery status: {e}", exc_info=True)
 
 
-async def _deliver_one(entry: dict) -> bool:
-    """Attempt to deliver a single queued webhook. Returns True on success."""
+async def _deliver_one(entry: dict) -> bool | None:
+    """Return True on success, False for retry, None for permanent failure."""
     url = entry["url"]
     payload = entry["payload"]
     webhook_secret = entry.get("webhook_secret")
@@ -126,7 +126,7 @@ async def _deliver_one(entry: dict) -> bool:
     try:
         async with httpx.AsyncClient(follow_redirects=True) as client:
             resp = await client.post(url, content=payload_bytes, headers=headers, timeout=30.0)
-            if resp.status_code < 300:
+            if 200 <= resp.status_code < 300:
                 logger.info(f"[retry-worker] Delivered queued webhook to {url} [{label}]: {resp.status_code}")
                 return True
             if resp.status_code >= 500 or resp.status_code == 429:
@@ -134,7 +134,7 @@ async def _deliver_one(entry: dict) -> bool:
                 return False
             # 4xx (except 429) — treat as permanent failure, don't retry
             logger.warning(f"[retry-worker] Permanent failure for {url} [{label}]: {resp.status_code}. Dropping.")
-            return True  # return True so it's not re-enqueued
+            return None
     except (httpx.TimeoutException, httpx.ConnectError) as e:
         # v0.10.5 Pack S (#277) — log type + repr; bare `{e}` was empty
         # string for httpx exceptions with empty args, leaving operators
@@ -217,7 +217,16 @@ async def _process_queue(redis_client: Any) -> int:
         success = await _deliver_one(entry)
         processed += 1
 
-        if success:
+        if success is None:
+            if meeting_id:
+                await _update_meeting_delivery_status(meeting_id, {
+                    "url": url,
+                    "attempts": attempt + 1,
+                    "status": "failed",
+                    "error": "Non-retryable HTTP response",
+                    "failed_at": datetime.now(timezone.utc).isoformat(),
+                }, outbound_event_key=outbound_event_key)
+        elif success:
             if meeting_id:
                 await _update_meeting_delivery_status(meeting_id, {
                     "url": url,

@@ -31,7 +31,7 @@ import os
 import time
 import uuid
 from datetime import datetime, timedelta
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Coroutine, Optional
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -549,6 +549,56 @@ async def recover_recordings_jsonb_from_storage(
     return True
 
 
+# Jobs that outlived the sweep that found them (see _run_without_blocking).
+_long_jobs: set[asyncio.Task] = set()
+FINALIZE_WAIT_SECONDS = 60
+# Longer than any single transcription request, so only recordings sent in parts go on
+# in the background.
+FINAL_TRANSCRIPTION_WAIT_SECONDS = 1800
+
+
+async def _run_without_blocking(job: Coroutine[Any, Any, bool], *, wait_seconds: float, name: str) -> bool:
+    """Run a job; if it takes longer than `wait_seconds`, let it finish in the background.
+
+    A day-long recording takes up to an hour to assemble and hours to transcribe. The
+    sweep that found it also serves every other meeting. The job handles its own
+    errors. Returns its result, or False while it is still running. A job of the same
+    name is never started twice, also when Redis is down and its lock fails open.
+    """
+    if any(running.get_name() == name for running in _long_jobs):
+        job.close()
+        return False
+    task = asyncio.create_task(job, name=name)
+    _long_jobs.add(task)
+    task.add_done_callback(_long_jobs.discard)
+    done, _ = await asyncio.wait({task}, timeout=wait_seconds)
+    if not done:
+        logger.info("[sweep] %s continues in the background", name)
+        return False
+    return task.result()
+
+
+async def _finalize_recording_job(
+    db_session_factory: Callable[[], AsyncSession], meeting_id: int,
+) -> bool:
+    from .recording_finalizer import finalize_recording_master, master_finalize_lock
+
+    try:
+        async with master_finalize_lock(meeting_id) as acquired:
+            if not acquired:
+                return False  # the exit callback's job is on it
+            async with db_session_factory() as db:
+                await finalize_recording_master(meeting_id, db)
+        logger.warning("[sweep] unfinalized-recordings finalized meeting_id=%s", meeting_id)
+        return True
+    except Exception as e:
+        logger.error(
+            "[sweep] unfinalized-recordings finalize failed meeting_id=%s: %s",
+            meeting_id, str(e)[:200], exc_info=True,
+        )
+        return False
+
+
 async def _sweep_unfinalized_recordings(
     db_session_factory: Callable[[], AsyncSession],
 ) -> int:
@@ -565,7 +615,6 @@ async def _sweep_unfinalized_recordings(
     recording_finalizer to own the master path/playback_url write.
     """
     from datetime import datetime, timedelta
-    from .recording_finalizer import finalize_recording_master
     from .video_mux import needs_video_audio_mux
 
     cutoff = datetime.utcnow() - timedelta(seconds=UNFINALIZED_RECORDINGS_MIN_AGE_SECONDS)
@@ -756,22 +805,70 @@ async def _sweep_unfinalized_recordings(
                     await db.rollback()
 
             if changed or has_unfinalized_jsonb:
-                try:
-                    await finalize_recording_master(meeting_id, db)
+                if await _run_without_blocking(
+                    _finalize_recording_job(db_session_factory, meeting_id),
+                    wait_seconds=FINALIZE_WAIT_SECONDS,
+                    name=f"finalize-recording-{meeting_id}",
+                ):
                     swept += 1
-                    logger.warning(
-                        "[sweep] unfinalized-recordings finalized meeting_id=%s "
-                        "changed=%s had_unfinalized_jsonb=%s",
-                        meeting_id, changed, has_unfinalized_jsonb,
-                    )
-                except Exception as e:
-                    logger.error(
-                        "[sweep] unfinalized-recordings finalize failed meeting_id=%s: %s",
-                        meeting_id, str(e)[:200], exc_info=True,
-                    )
-                    await db.rollback()
 
     return swept
+
+
+async def _final_transcription_job(
+    db_session_factory: Callable[[], AsyncSession], meeting_id: int,
+) -> bool:
+    from fastapi import HTTPException
+    from .final_transcription import run_deferred_transcription
+
+    try:
+        async with db_session_factory() as db:
+            result = await run_deferred_transcription(
+                meeting_id,
+                db,
+                mode="replace",
+                triggered_by="final_transcription_sweep",
+            )
+        if result.segment_count == 0 and result.replaced_realtime_count == 0:
+            logger.info(
+                "[sweep] final-transcription skipped meeting_id=%s reason=no_speaker_events",
+                meeting_id,
+            )
+        else:
+            logger.info(
+                "[sweep] final-transcription succeeded meeting_id=%s",
+                meeting_id,
+            )
+        return True
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            logger.debug(
+                "[sweep] final-transcription waiting for master meeting_id=%s detail=%s",
+                meeting_id,
+                exc.detail,
+            )
+        elif exc.status_code in {500, 502, 503, 504}:
+            logger.warning(
+                "[sweep] final-transcription retryable failure meeting_id=%s status=%s detail=%s",
+                meeting_id,
+                exc.status_code,
+                exc.detail,
+            )
+        else:
+            logger.error(
+                "[sweep] final-transcription terminal failure meeting_id=%s status=%s detail=%s",
+                meeting_id,
+                exc.status_code,
+                exc.detail,
+            )
+    except Exception as exc:
+        logger.error(
+            "[sweep] final-transcription unexpected failure meeting_id=%s: %s",
+            meeting_id,
+            str(exc)[:200],
+            exc_info=True,
+        )
+    return False
 
 
 async def _sweep_final_transcription_jobs(
@@ -783,14 +880,12 @@ async def _sweep_final_transcription_jobs(
     This sweep does the heavy work after recording master finalization has had
     a chance to complete.
     """
-    from fastapi import HTTPException
     from sqlalchemy import text
     from .final_transcription import (
         FINAL_TRANSCRIPTION_MAX_ATTEMPTS,
         FINAL_TRANSCRIPTION_SWEEP_LIMIT,
         _set_final_transcription_state,
         final_transcription_retry_eligible,
-        run_deferred_transcription,
     )
 
     swept = 0
@@ -842,7 +937,11 @@ async def _sweep_final_transcription_jobs(
                     lease = datetime.min
                 if lease > datetime.utcnow():
                     continue
-                if job.get("provider") == "gemini" and job.get("provider_started_at"):
+                if (
+                    job.get("provider") == "gemini"
+                    and job.get("provider_started_at")
+                    and not job.get("resumable")
+                ):
                     _set_final_transcription_state(
                         meeting,
                         status="unknown_manual_reconcile",
@@ -887,52 +986,14 @@ async def _sweep_final_transcription_jobs(
                 )
                 continue
 
-            try:
-                result = await run_deferred_transcription(
-                    meeting_id,
-                    db,
-                    mode="replace",
-                    triggered_by="final_transcription_sweep",
-                )
+            # The job locks the row in its own session.
+            await db.rollback()
+            if await _run_without_blocking(
+                _final_transcription_job(db_session_factory, meeting_id),
+                wait_seconds=FINAL_TRANSCRIPTION_WAIT_SECONDS,
+                name=f"final-transcription-{meeting_id}",
+            ):
                 swept += 1
-                if result.segment_count == 0 and result.replaced_realtime_count == 0:
-                    logger.info(
-                        "[sweep] final-transcription skipped meeting_id=%s reason=no_speaker_events",
-                        meeting_id,
-                    )
-                else:
-                    logger.info(
-                        "[sweep] final-transcription succeeded meeting_id=%s",
-                        meeting_id,
-                    )
-            except HTTPException as exc:
-                if exc.status_code == 404:
-                    logger.debug(
-                        "[sweep] final-transcription waiting for master meeting_id=%s detail=%s",
-                        meeting_id,
-                        exc.detail,
-                    )
-                elif exc.status_code in {500, 502, 503, 504}:
-                    logger.warning(
-                        "[sweep] final-transcription retryable failure meeting_id=%s status=%s detail=%s",
-                        meeting_id,
-                        exc.status_code,
-                        exc.detail,
-                    )
-                else:
-                    logger.error(
-                        "[sweep] final-transcription terminal failure meeting_id=%s status=%s detail=%s",
-                        meeting_id,
-                        exc.status_code,
-                        exc.detail,
-                    )
-            except Exception as exc:
-                logger.error(
-                    "[sweep] final-transcription unexpected failure meeting_id=%s: %s",
-                    meeting_id,
-                    str(exc)[:200],
-                    exc_info=True,
-                )
 
     return swept
 
@@ -940,13 +1001,15 @@ async def _sweep_final_transcription_jobs(
 async def _sweep_drive_export_jobs(
     db_session_factory: Callable[[], AsyncSession],
 ) -> int:
-    """Process queued Google Drive export jobs for calendar-origin meetings."""
+    """Process calendar jobs and newly queued title-based delivery jobs."""
     from sqlalchemy import text
+    from .meeting_minutes import final_package_enabled
     from .drive_export import (
         DRIVE_EXPORT_MAX_ATTEMPTS,
         DRIVE_EXPORT_SWEEP_LIMIT,
         DriveExportError,
         _set_drive_export_state,
+        drive_export_is_stale,
         drive_export_retry_eligible,
         run_drive_export,
     )
@@ -956,9 +1019,15 @@ async def _sweep_drive_export_jobs(
         rows = (await db.execute(text("""
             SELECT id FROM meetings
             WHERE status IN (:completed, :failed)
-              AND data #>> '{calendar_event,source}' = 'google_calendar'
               AND (
-                data #>> '{drive_export,status}' = 'queued'
+                data #>> '{calendar_event,source}' = 'google_calendar'
+                OR (
+                  :title_delivery_enabled
+                  AND data #>> '{drive_export,title_delivery_enabled}' = 'true'
+                )
+              )
+              AND (
+                data #>> '{drive_export,status}' IN ('queued', 'running')
                 OR (
                   data #>> '{drive_export,status}' = 'failed'
                   AND COALESCE(data #>> '{drive_export,retryable}', 'false') = 'true'
@@ -970,6 +1039,7 @@ async def _sweep_drive_export_jobs(
             "completed": MeetingStatus.COMPLETED.value,
             "failed": MeetingStatus.FAILED.value,
             "limit": DRIVE_EXPORT_SWEEP_LIMIT,
+            "title_delivery_enabled": final_package_enabled(),
         })).fetchall()
 
         for row in rows:
@@ -986,7 +1056,9 @@ async def _sweep_drive_export_jobs(
             data = dict(meeting.data or {}) if isinstance(meeting.data, dict) else {}
             job = dict(data.get("drive_export") or {})
             status = job.get("status")
-            if status == "done" or status == "running":
+            if status == "done":
+                continue
+            if status == "running" and not drive_export_is_stale(job):
                 continue
             if status == "failed" and not job.get("retryable"):
                 continue

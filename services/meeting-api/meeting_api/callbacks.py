@@ -32,6 +32,7 @@ from .meetings import (
     schedule_status_webhook_task,
     get_redis,
 )
+from .final_transcription import queue_final_transcription
 from .post_meeting import run_all_tasks
 from .recording_finalizer import finalize_recording_master_job
 from .participant_roster import merge_participant_roster_data
@@ -559,6 +560,13 @@ async def bot_exit_callback(
         updated_data["exit_callback_exit_code"] = exit_code
         meeting.data = updated_data
         meeting.end_time = exit_finished_at
+        if meeting.status in (MeetingStatus.COMPLETED.value, MeetingStatus.FAILED.value):
+            # run_all_tasks queues it too, but only after the master was assembled, which
+            # takes up to an hour. A restart in between must not lose the transcript.
+            try:
+                queue_final_transcription(meeting, triggered_by="bot_exit")
+            except Exception:
+                logger.exception(f"Could not queue the transcript of meeting {meeting.id} yet")
         await db.commit()
         await db.refresh(meeting)
 

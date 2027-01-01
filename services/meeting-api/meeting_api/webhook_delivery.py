@@ -200,7 +200,7 @@ async def deliver_with_result(
             the originating record on eventual success/failure.
 
     Returns:
-        ``DeliveryResult(status="delivered")`` on HTTP response,
+        ``DeliveryResult(status="delivered")`` on a successful HTTP response,
         ``status="queued"`` when Redis durable retry accepted it, otherwise
         ``status="failed"``.
     """
@@ -216,10 +216,14 @@ async def deliver_with_result(
 
     try:
         resp = await with_retry(_send, max_retries=max_retries, label=label or f"webhook {url}")
-        if resp.status_code < 300:
+        if 200 <= resp.status_code < 300:
             logger.info(f"Webhook delivered to {url}: {resp.status_code}")
         else:
             logger.warning(f"Webhook {url} returned {resp.status_code}: {resp.text[:200]}")
+            return DeliveryResult(
+                status="failed", response=resp,
+                error=f"Webhook returned HTTP {resp.status_code}",
+            )
         return DeliveryResult(status="delivered", response=resp)
     except Exception as e:
         logger.error(f"Webhook delivery failed after retries for {url}: {e}")
