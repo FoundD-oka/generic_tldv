@@ -6,6 +6,7 @@ import { getSegmentPublisher } from "../../index";
 import { ensureBrowserUtils } from "../../utils/injection";
 import { MediaRecorderCapture, UnifiedRecordingPipeline } from "../../services/audio-pipeline";
 import { observeParticipantRoster, resetParticipantRoster } from "../../services/participant-roster";
+import { keepSpeakerEvent, resetSpeakerEvents } from "../../services/speaker-event-store";
 import { MeetingSilenceMonitor } from "../../services/meeting-silence";
 import { SileroVAD } from "../../services/vad";
 import {
@@ -30,6 +31,7 @@ let silenceCheckInterval: ReturnType<typeof setInterval> | null = null;
 export async function startGoogleRecording(page: Page, botConfig: BotConfig): Promise<void> {
   log("Starting Google Meet recording");
   resetParticipantRoster();
+  resetSpeakerEvents();
   try {
     await page.exposeFunction('__vexaObserveParticipantRoster', (entries: unknown) => {
       observeParticipantRoster(entries, botConfig.botName, Date.now(), botConfig.connectionId);
@@ -38,6 +40,12 @@ export async function startGoogleRecording(page: Page, botConfig: BotConfig): Pr
     // A reused page may already have the binding. Keep recording functional;
     // browser-side accumulation is still available for the final snapshot.
     log(`[Participant Roster] Browser binding unavailable: ${error?.message}`);
+  }
+  try {
+    await page.exposeFunction('__vexaKeepSpeakerEvent', keepSpeakerEvent);
+  } catch (error: any) {
+    // The page still accumulates the events for the read on exit.
+    log(`[Speaker Events] Browser binding unavailable: ${error?.message}`);
   }
 
   // (Segment publisher session-start re-alignment is owned by
@@ -334,6 +342,8 @@ export async function startGoogleRecording(page: Page, botConfig: BotConfig): Pr
           const initializeGoogleSpeakerDetection = (audioService: any, botConfigData: any) => {
             const selectorsTyped = selectors as any;
 
+            // A recording never inherits the events of an earlier one.
+            (window as any).__vexaSpeakerEvents = [];
             const speakingStates = new Map<string, string>();
             const priorParticipantRoster = (window as any).__vexaParticipantRoster;
             const participantRoster = Object.assign(
@@ -534,17 +544,28 @@ export async function startGoogleRecording(page: Page, botConfig: BotConfig): Pr
               if (sessionStartTime === null) {
                 return;
               }
-              const relativeTimestampMs = Date.now() - sessionStartTime;
+              // Same clock as the session start; Date.now() can be stepped mid-meeting.
+              const relativeTimestampMs = Math.round(performance.timeOrigin + performance.now()) - sessionStartTime;
               const participantId = getGoogleParticipantId(participantElement);
               const participantName = getGoogleParticipantName(participantElement);
               // Accumulate for persistence (direct bot accumulation)
               (window as any).__vexaSpeakerEvents = (window as any).__vexaSpeakerEvents || [];
-              (window as any).__vexaSpeakerEvents.push({
+              const speakerEvent = {
                 event_type: eventType,
                 participant_name: participantName,
                 participant_id: participantId,
                 relative_timestamp_ms: relativeTimestampMs,
-              });
+              };
+              (window as any).__vexaSpeakerEvents.push(speakerEvent);
+              // This page is gone once the call ends before the bot leaves, so
+              // the bot keeps its own copy. A failed hand-over must not disturb
+              // speaker detection; the array above is still read on exit.
+              const keepSpeakerEvent = (window as any).__vexaKeepSpeakerEvent;
+              if (typeof keepSpeakerEvent === 'function') {
+                try {
+                  Promise.resolve(keepSpeakerEvent(speakerEvent)).catch(() => {});
+                } catch {}
+              }
             }
 
             // Debug: log all class mutations to discover current Google Meet speaking classes

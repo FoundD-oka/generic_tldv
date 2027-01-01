@@ -18,7 +18,7 @@ from .models import TranscriptionDictionaryTerm
 
 router = APIRouter()
 
-MAX_DICTIONARY_TERMS = 200
+MAX_DICTIONARY_TERMS = 600
 MAX_TERM_LENGTH = 100
 _LOCK_NAMESPACE = 0x544C4456  # "TLDV"
 

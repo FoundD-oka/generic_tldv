@@ -16,7 +16,9 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # core の playwright 1.56.0 は ubuntu 26.04 に未対応で、chromium を入れられない。
+    # ubuntu-latest が 26.04 になったため、対応している 24.04 に固定する。
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
       run:
