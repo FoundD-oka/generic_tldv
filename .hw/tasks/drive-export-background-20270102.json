@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "id": "drive-export-background-20270102",
+  "status": "implemented",
+  "request": "議事録を作っている間も、録音Botの停止・固まった会議の救済・録音の復旧が進むようにする",
+  "original_request": "直す",
+  "purpose": "議事録づくりは1件に11〜48分かかる（2026-12-25〜30 の実績）。会議アプリはその完了を1会議につき最長30分待ち、同じループの処理がすべて止まっていた。固まったBotが会議に残り続けたり、録音の復旧が遅れたりするのを防ぐ",
+  "acceptance": [
+    "カボスが議事録を作っている間も、録音Botの停止、stopping のまま固まった会議の救済、録音の復旧が、いつもの周期で進む",
+    "議事録の依頼とDrive保存は、同時に2つ動かない。1つ終わったら次の周期で続きを始める",
+    "Drive保存で例外が起きてもループは止まらず、記録に残って次の周期で再び試す",
+    "Drive保存が失敗したときの記録が、同時に書かれた録音の復旧結果を消さない",
+    "既存のテストを削除・skip・緩和しない"
+  ],
+  "deliverable": [
+    "services/meeting-api/meeting_api/sweeps.py と drive_export.py の変更",
+    "services/meeting-api/tests/test_sweeps_drive_export_background.py と test_drive_export.py の追加テスト"
+  ],
+  "constraints": [
+    "本番への反映と main へのマージは、それぞれユーザーの確認を取ってから行う",
+    ".env と deploy は変えない"
+  ],
+  "confirmed": [
+    "議事録づくりを使う設定（KABOSU_POST_MEETING_PACKAGE_ENABLED=true、本番と同じ）では、議事録を待つ前に DB を commit するので、待っている間に会議の行の鍵も、開いたままのトランザクションも残らない",
+    "録音の復旧（_sweep_unfinalized_recordings）と録音の組み立ては、書く前に鍵をかけて読み直す。Drive保存の失敗の記録も同じ形にそろえた"
+  ],
+  "known_limits": [
+    "Drive保存そのものは今までどおり1会議ずつ。前の会議の議事録が終わるまで、次の会議の保存は待つ",
+    "新しいDrive保存を始める周期ごとに、最長5秒待つ。録音の組み立ては1会議につき最長60秒待つ（今までと同じ）",
+    "集計のやり直し（_sweep_aggregation_retry）は鍵をかけずに読む。通信の間に同じ会議のDrive保存が終わると、保存の記録が running に戻り、60分後にもう一度保存してDriveに同じ文書が2つできるおそれがある。本番では、やり直しの対象になっている会議は207件中0件（2027-01-02）",
+    "Drive保存全体の時間制限はない。DBの応答が返らないなどで止まると、次の保存は再起動まで始まらない（直す前は、同じ状況でループごと止まっていた）"
+  ],
+  "evidence": {
+    "tests": "2027-01-02、meeting-api 1092件合格（19件は本物のDBなどが必要で対象外）。追加した8件のうち、停止が進むことを見る1件と、失敗の記録がほかの書き込みを消さないことを見る4件は、直す前のコードで失敗する。.hw/verify.sh は既知の失敗3件のみ",
+    "real_db": "2027-01-02、使い捨ての PostgreSQL 17 と Redis 7 で本物のループを動かし、議事録に20秒かかる偽のカボスで測定。Botの停止までの待ちは、直す前が20.1秒、直したあとが5.0秒。議事録の依頼は1回、Drive保存は done、途中で別に書いた内容も残った。この測定のあとに変えたのは、失敗したときの記録の書き方とテストだけ"
+  },
+  "review_required": true,
+  "review_paths": [
+    "services/meeting-api/meeting_api/sweeps.py",
+    "services/meeting-api/meeting_api/drive_export.py",
+    "services/meeting-api/tests/test_sweeps_drive_export_background.py",
+    "services/meeting-api/tests/test_drive_export.py"
+  ],
+  "sources": [
+    "2027-01-02 ユーザー: 直す（提示した案は、Botの停止が待たされる不具合を直して新しいPRを作る。本番に入れる前と、マージの前に、もう一度聞く）"
+  ],
+  "review": "2027-01-02 の独立レビュー1回目 pass。マージ前に直すべきものはなし。直さなくてもよい指摘のうち、失敗の記録が録音の復旧を消しうる件、時間に頼ったテスト、この記録の言い回しを直した。直したあとの再レビューはしていないが、レビューが使った再現の台本では、復旧が残るようになった",
+  "remaining": [
+    "本番への反映",
+    "実際の会議で、議事録づくり中にBotの停止が進むことの確認"
+  ]
+}

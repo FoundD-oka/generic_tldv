@@ -650,6 +650,47 @@ async def test_run_drive_export_permission_failure_marks_failed_with_file_id(mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("package", ["true", "false"])
+@pytest.mark.parametrize("error", [RuntimeError("down"), "drive"], ids=["unexpected", "drive error"])
+async def test_a_failed_export_keeps_what_was_written_meanwhile(monkeypatch, package, error):
+    """The recording rescue runs at the same time and writes the same JSON."""
+    from meeting_api.drive_export import DriveExportError
+
+    monkeypatch.setenv("KABOSU_POST_MEETING_PACKAGE_ENABLED", package)
+    meeting = make_meeting(
+        id=TEST_MEETING_ID,
+        status=MeetingStatus.COMPLETED.value,
+        data={
+            "calendar_event": _calendar_event(),
+            "final_transcription": {
+                "status": "succeeded", "provider": "gemini", "run_id": "run-1",
+                "source": "deferred_recording_master", "segment_count": 1,
+            },
+            "drive_export": {"status": "queued", "attempts": 0},
+        },
+        created_at=datetime(2026, 7, 3, 1, 0, 0),
+    )
+    db = AsyncMock()
+    db.execute = AsyncMock(side_effect=[MockResult([meeting]), MockResult([])])
+
+    async def refresh(row, with_for_update=False):
+        assert with_for_update is True  # or a write could still land before our commit
+        row.data = {**row.data, "recordings": [{"id": 1}]}
+
+    db.refresh = AsyncMock(side_effect=refresh)
+    failing = AsyncMock(side_effect=DriveExportError("down") if error == "drive" else error)
+
+    with patch("meeting_api.drive_export.attributes.flag_modified", new=MagicMock()), \
+         patch("meeting_api.drive_export._generate_minutes", new=failing), \
+         patch("meeting_api.drive_export.upload_markdown_to_drive", new=failing):
+        with pytest.raises(DriveExportError):
+            await run_drive_export(TEST_MEETING_ID, db)
+
+    assert meeting.data["recordings"] == [{"id": 1}]
+    assert meeting.data["drive_export"]["status"] == "failed"
+
+
+@pytest.mark.asyncio
 async def test_run_drive_export_regrants_permission_when_file_recreated(monkeypatch):
     """Drive 404 on the recorded file -> new file, so the old grant no longer applies."""
     monkeypatch.setenv("KABOSU_DRIVE_SHARE_DOMAIN", "bonginkan.ai")
