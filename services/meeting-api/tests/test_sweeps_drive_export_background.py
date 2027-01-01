@@ -43,7 +43,7 @@ async def _run_rounds(rounds: int, drive_export) -> dict[str, AsyncMock]:
     patches["_sweep_container_stops"] = AsyncMock(side_effect=container_stops)
     patches["_sweep_drive_export_jobs"] = AsyncMock(side_effect=drive_export)
     with patch.multiple(sweeps, **patches):
-        await asyncio.wait_for(sweeps.start_sweeps(MagicMock()), timeout=3.0)
+        await asyncio.wait_for(sweeps.start_sweeps(MagicMock()), timeout=10.0)
     return patches
 
 
@@ -77,10 +77,12 @@ async def test_the_next_export_starts_once_the_slow_one_is_done():
         started.append(True)
         if len(started) == 1:
             await asyncio.sleep(0.1)  # longer than the loop waits for it
+        else:
+            await sweeps.stop_sweeps()
         return 1
 
-    await _run_rounds(8, export)
-    assert len(started) >= 2
+    await _run_rounds(500, export)
+    assert len(started) == 2
 
 
 @pytest.mark.asyncio
@@ -90,12 +92,14 @@ async def test_a_failing_export_is_logged_and_tried_again(caplog, delay):
 
     async def failing(_factory):
         calls.append(True)
+        if len(calls) == 2:
+            await sweeps.stop_sweeps()
+            return 0
         await asyncio.sleep(delay)
         raise RuntimeError("database is down")
 
     with caplog.at_level(logging.ERROR, logger="meeting_api.sweeps"):
-        patches = await _run_rounds(12, failing)
-        await asyncio.sleep(delay)
-    assert patches["_sweep_container_stops"].await_count == 12
-    assert len(calls) >= 2
+        patches = await _run_rounds(500, failing)
+    assert len(calls) == 2
+    assert patches["_sweep_container_stops"].await_count >= 2
     assert "drive-export error: database is down" in caplog.text

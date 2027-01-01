@@ -330,8 +330,8 @@ async def run_drive_export(
             if not upload.get("id") or not upload.get("webViewLink"):
                 raise DriveExportError("Combined minutes and transcript link is required")
     except DriveExportError as exc:
-        if package:
-            await db.refresh(meeting)
+        # Other sweeps write the same JSON while this export runs.
+        await db.refresh(meeting, with_for_update=True)
         _set_drive_export_state(
             meeting,
             status="failed",
@@ -347,8 +347,8 @@ async def run_drive_export(
         await db.commit()
         raise
     except Exception as exc:
-        if package:
-            await db.refresh(meeting)
+        # Other sweeps write the same JSON while this export runs.
+        await db.refresh(meeting, with_for_update=True)
         _set_drive_export_state(
             meeting,
             status="failed",
