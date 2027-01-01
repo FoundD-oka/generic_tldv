@@ -555,6 +555,8 @@ FINALIZE_WAIT_SECONDS = 60
 # Longer than any single transcription request, so only recordings sent in parts go on
 # in the background.
 FINAL_TRANSCRIPTION_WAIT_SECONDS = 1800
+# A plain upload takes a few seconds. Kabosu's minutes take up to half an hour per meeting.
+DRIVE_EXPORT_WAIT_SECONDS = 5
 
 
 async def _run_without_blocking(job: Coroutine[Any, Any, bool], *, wait_seconds: float, name: str) -> bool:
@@ -1104,6 +1106,17 @@ async def _sweep_drive_export_jobs(
     return swept
 
 
+async def _drive_export_job(db_session_factory: Callable[[], AsyncSession]) -> bool:
+    try:
+        exported = await _sweep_drive_export_jobs(db_session_factory)
+    except Exception as e:
+        logger.error("[sweeps] drive-export error: %s", e, exc_info=True)
+        return False
+    if exported > 0:
+        logger.info("[sweeps] exported %s transcript(s) to Drive", exported)
+    return exported > 0
+
+
 # Issue #27 Phase 4 / PII policy §3 — voiceprint retention runs ~daily, not
 # every 60s poll interval; a module-level guard timestamp is the cheapest
 # way to add a day-cadence sub-schedule inside the existing sweep loop
@@ -1200,7 +1213,8 @@ async def start_sweeps(
       - Pack E.1-sibling: unfinalized recordings repair/finalize
       - Issue #2: final transcription replacement
         → ST-6 で start_final_transcription_worker(独立ループ)へ分離
-      - Calendar-origin Drive export after final transcription
+      - Calendar-origin Drive export after final transcription (one at a time,
+        continues in the background while Kabosu writes the minutes)
       - Issue #27 Phase 4: voiceprint retention (day-guarded)
 
     Pattern mirrors webhook_retry_worker.start_retry_worker — same
@@ -1258,15 +1272,13 @@ async def start_sweeps(
         # 1件あたり最大 DEFERRED_TRANSCRIPTION_TIMEOUT_SECONDS 待つ処理が
         # 他 sweep を直列に止めていたため、start_final_transcription_worker へ分離した。
 
-        try:
-            drive_exported = await _sweep_drive_export_jobs(db_session_factory)
-            if drive_exported > 0:
-                logger.info(
-                    f"[sweeps] iteration {sweep_iterations}: "
-                    f"exported {drive_exported} calendar transcript(s) to Drive"
-                )
-        except Exception as e:
-            logger.error(f"[sweeps] iteration {sweep_iterations} drive-export error: {e}", exc_info=True)
+        # The export waits for Kabosu's minutes. Waiting here would hold up the bot stops
+        # below and the rescues above for as long, so it goes on in the background.
+        await _run_without_blocking(
+            _drive_export_job(db_session_factory),
+            wait_seconds=DRIVE_EXPORT_WAIT_SECONDS,
+            name="drive-export",
+        )
 
         try:
             voiceprints_retired = await _sweep_voiceprint_retention(db_session_factory)
