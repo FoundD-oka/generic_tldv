@@ -20,7 +20,7 @@ const EMBEDDED_LOGODARK_DATA_URI =
  * How it works:
  * 1. An addInitScript patches navigator.mediaDevices.getUserMedia so that
  *    when Google Meet requests video, it gets a MediaStream from a hidden canvas.
- * 2. The canvas is 1920x1080 and initially shows a black screen.
+ * 2. The canvas is 1280x720 (1 fps) and initially shows a black screen.
  * 3. To show an image, we call page.evaluate() to draw it onto the canvas.
  * 4. The canvas.captureStream() automatically updates the video track.
  *
@@ -36,6 +36,10 @@ export class ScreenContentService {
   // Can be overridden via setAvatar() API
   private _defaultAvatarDataUri: string | null = null;
   private _customAvatarDataUri: string | null = null;
+  // True when the default avatar is the full-frame recording notice
+  // (kabosu-recording-notice.png). It is drawn to fill the camera frame
+  // instead of as a small centered logo.
+  private _defaultAvatarFillsFrame: boolean = false;
 
   constructor(page: Page, defaultAvatarUrl?: string) {
     this.page = page;
@@ -52,6 +56,23 @@ export class ScreenContentService {
     try {
       // Try multiple paths (dev vs Docker). The repository currently ships
       // vexa-logo-default.png; keep vexa-logo-light.png as a legacy fallback.
+      // The recording notice ("この会議は議事録の作成のために録画されています。")
+      // is the product default. It is a 16:9 slide, shown full-frame.
+      const noticePaths = [
+        path.join(__dirname, '../../assets/kabosu-recording-notice.png'),
+        path.join(__dirname, '../assets/kabosu-recording-notice.png'),
+        '/app/vexa-bot/core/assets/kabosu-recording-notice.png',
+        '/app/assets/kabosu-recording-notice.png',
+      ];
+      for (const p of noticePaths) {
+        if (fs.existsSync(p)) {
+          const buf = fs.readFileSync(p);
+          this._defaultAvatarDataUri = `data:image/png;base64,${buf.toString('base64')}`;
+          this._defaultAvatarFillsFrame = true;
+          log(`[ScreenContent] Default avatar (recording notice, full frame) loaded from ${p} (${buf.length} bytes)`);
+          return;
+        }
+      }
       const possiblePaths = [
         path.join(__dirname, '../../assets/vexa-logo-default.png'),
         path.join(__dirname, '../assets/vexa-logo-default.png'),
@@ -115,8 +136,8 @@ export class ScreenContentService {
 
         const canvas = document.createElement('canvas');
         canvas.id = '__vexa_screen_canvas';
-        canvas.width = 1920;
-        canvas.height = 1080;
+        canvas.width = 1280;
+        canvas.height = 720;
         canvas.style.position = 'fixed';
         canvas.style.top = '-9999px';
         canvas.style.left = '-9999px';
@@ -124,9 +145,9 @@ export class ScreenContentService {
 
         const ctx = canvas.getContext('2d')!;
         ctx.fillStyle = '#000000';
-        ctx.fillRect(0, 0, 1920, 1080);
+        ctx.fillRect(0, 0, 1280, 720);
 
-        const stream = canvas.captureStream(30);
+        const stream = canvas.captureStream(1);
 
         (window as any).__vexa_canvas = canvas;
         (window as any).__vexa_canvas_ctx = ctx;
@@ -183,9 +204,11 @@ export class ScreenContentService {
           ctx.putImageData(pixel, 0, 0);
         } catch {}
 
-        requestAnimationFrame(pump);
       };
-      requestAnimationFrame(pump);
+      // The notice is a still image: one touch per second keeps the stream alive.
+      // A per-animation-frame pixel readback (60/s) on a full-size canvas
+      // drove the bot renderer to ~2.5 GiB and ~3x CPU.
+      setInterval(pump, 1000);
       console.log('[Vexa] Frame pump started for continuous captureStream output');
     });
     log('[ScreenContent] Frame pump started');
@@ -335,6 +358,7 @@ export class ScreenContentService {
           b.ariaLabel.toLowerCase().includes('camera') ||
           b.ariaLabel.toLowerCase().includes('video') ||
           b.ariaLabel.toLowerCase().includes('камер') ||
+          b.ariaLabel.includes('カメラ') ||
           b.tooltip.toLowerCase().includes('camera') ||
           b.tooltip.toLowerCase().includes('video')
         );
@@ -352,6 +376,10 @@ export class ScreenContentService {
       'button[aria-label="turn on camera"]',
       'button[aria-label="Включить камеру"]',
       'button[data-tooltip="Turn on camera"]',
+      // Google Meet, Japanese UI (authenticated bots follow the account language)
+      // (observed label style: "マイクをオフ", so match by prefix)
+      'button[aria-label^="カメラをオン"]',
+      'button[data-tooltip^="カメラをオン"]',
       // Teams selectors — multiple aria-label variants
       'button[aria-label="Turn on video"]',
       'button[aria-label="turn on video"]',
@@ -374,6 +402,7 @@ export class ScreenContentService {
         'button[aria-label="Turn off camera"]',
         'button[aria-label="turn off camera"]',
         'button[aria-label="Выключить камеру"]',
+        'button[aria-label^="カメラをオフ"]',
         // Teams — multiple variants
         'button[aria-label="Turn off video"]',
         'button[aria-label="turn off video"]',
@@ -474,7 +503,7 @@ export class ScreenContentService {
 
       // Always create a fresh captureStream to get a live track.
       // Google Meet's camera toggle can kill previous tracks.
-      const freshStream = canvas.captureStream(30);
+      const freshStream = canvas.captureStream(1);
       (window as any).__vexa_canvas_stream = freshStream;
       const canvasTrack = freshStream.getVideoTracks()[0];
       if (!canvasTrack) return { success: false, reason: 'failed to get canvas track from fresh stream' };
@@ -912,7 +941,8 @@ export class ScreenContentService {
    * The logo is drawn small (~12% of canvas height) and centered.
    */
   private async _drawAvatarOnCanvas(avatarUri: string): Promise<void> {
-    await this.page.evaluate(async (imgSrc: string) => {
+    const fillFrame = this._defaultAvatarFillsFrame && avatarUri === this._defaultAvatarDataUri;
+    await this.page.evaluate(async ({ imgSrc, fillFrame }: { imgSrc: string; fillFrame: boolean }) => {
       const canvas = (window as any).__vexa_canvas as HTMLCanvasElement;
       const ctx = (window as any).__vexa_canvas_ctx as CanvasRenderingContext2D;
       if (!canvas || !ctx) return;
@@ -921,6 +951,18 @@ export class ScreenContentService {
         const img = new Image();
         img.crossOrigin = 'anonymous';
         img.onload = () => {
+          if (fillFrame) {
+            // Full-frame notice: white letterbox, image scaled to fit the frame.
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            const fit = Math.min(canvas.width / img.width, canvas.height / img.height);
+            const fw = img.width * fit;
+            const fh = img.height * fit;
+            ctx.drawImage(img, (canvas.width - fw) / 2, (canvas.height - fh) / 2, fw, fh);
+            resolve();
+            return;
+          }
+
           // Black background
           ctx.fillStyle = '#000000';
           ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -944,7 +986,7 @@ export class ScreenContentService {
         };
         img.src = imgSrc;
       });
-    }, avatarUri);
+    }, { imgSrc: avatarUri, fillFrame });
   }
 
   /**
@@ -987,12 +1029,12 @@ export function getVirtualCameraInitScript(): string {
       console.log('[Vexa] Virtual camera init script START in: ' + window.location.href);
       try {
       // ===== 1. Create the canvas and stream eagerly =====
-      // We create a 1920x1080 canvas and captureStream(30) immediately.
+      // We create a 1280x720 canvas and captureStream(1) immediately (static notice image; keeps CPU/memory low).
       // ScreenContentService.initialize() will find these globals and reuse them.
       const canvas = document.createElement('canvas');
       canvas.id = '__vexa_screen_canvas';
-      canvas.width = 1920;
-      canvas.height = 1080;
+      canvas.width = 1280;
+      canvas.height = 720;
       canvas.style.position = 'fixed';
       canvas.style.top = '-9999px';
       canvas.style.left = '-9999px';
@@ -1001,10 +1043,10 @@ export function getVirtualCameraInitScript(): string {
       if (ctx) {
         // Initial frame: black only. ScreenContentService.initialize() will draw the logo.
         ctx.fillStyle = '#000000';
-        ctx.fillRect(0, 0, 1920, 1080);
+        ctx.fillRect(0, 0, 1280, 720);
       }
 
-      const canvasStream = canvas.captureStream(30);
+      const canvasStream = canvas.captureStream(1);
 
       // Store globally for ScreenContentService to use
       window.__vexa_canvas = canvas;

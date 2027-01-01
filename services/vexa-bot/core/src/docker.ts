@@ -54,6 +54,8 @@ export const BotConfigSchema = z.object({
   defaultAvatarUrl: z.string().url().optional(),
   videoReceiveEnabled: z.boolean().optional(),
   cameraEnabled: z.boolean().optional(),
+  joinChatNotice: z.string().optional(),
+  joinChatNoticeNotBefore: z.string().optional(),
   authenticated: z.boolean().optional(),
   userdataS3Path: z.string().optional(),
   s3Endpoint: z.string().optional(),

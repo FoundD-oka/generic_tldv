@@ -142,6 +142,9 @@ export async function callStatusChangeCallback(
   const maxRetries = critical ? 5 : 3;
   const baseDelay = 1000; // 1 second
   const maxDelay = 4000;  // cap backoff so the total budget stays bounded
+  // The exit report carries every speaker event: about 24 MB after a day-long
+  // meeting, which meeting-api needs more than 5 s to store.
+  const timeoutMs = status === "completed" || status === "failed" ? 45000 : 5000;
   let sawDeliberate = false; // true once the server deliberately rejects (4xx / explicit non-accepted body)
 
   for (let attempt = 0; attempt < maxRetries; attempt++) {
@@ -169,9 +172,8 @@ export async function callStatusChangeCallback(
 
       log(`Sending unified status change callback to ${baseUrl} (attempt ${attempt + 1}/${maxRetries})`);
 
-      // Add timeout: 5 seconds max
       const controller = new AbortController();
-      timeoutId = setTimeout(() => controller.abort(), 5000);
+      timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
       const response = await fetch(baseUrl, {
         method: 'POST',
@@ -202,7 +204,9 @@ export async function callStatusChangeCallback(
           responseBody.status === 'processed' ||
           responseBody.status === 'ok' ||
           responseBody.status === 'container_updated' ||
-          responseBody.status === 'ignored'
+          responseBody.status === 'ignored' ||
+          // Stored; meeting-api changes the status once the container is gone.
+          responseBody.status === 'deferred'
         ) {log(`${status} status change callback sent and processed successfully (status=${responseBody.status})`);
           // v0.10.6 (#294): advance the lifecycle tracker on each
           // successful callback. Crashes after this point will now
@@ -235,7 +239,7 @@ export async function callStatusChangeCallback(
       }
     } catch (error: any) {
       if (timeoutId) clearTimeout(timeoutId);
-      const isTimeout = error.name === 'AbortError';log(`Callback attempt ${attempt + 1} failed: ${isTimeout ? 'timeout after 5s' : error.message}`);
+      const isTimeout = error.name === 'AbortError';log(`Callback attempt ${attempt + 1} failed: ${isTimeout ? `timeout after ${timeoutMs / 1000}s` : error.message}`);
       
       // If not last attempt, retry
       if (attempt < maxRetries - 1) {

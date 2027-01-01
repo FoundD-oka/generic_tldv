@@ -12,6 +12,48 @@ export interface ChatMessage {
   isFromBot: boolean;
 }
 
+// Google Chat inside the Meet side panel (meetings scheduled in Calendar).
+const EMBEDDED_CHAT = 'aside [data-panel-id="2"] iframe[src^="https://chat.google.com/"]';
+
+class TimeLimitError extends Error {}
+
+/** Reject with TimeLimitError when `work` takes longer than `ms`. */
+async function within<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new TimeLimitError(`no answer within ${ms}ms`)), ms);
+  });
+  try {
+    return await Promise.race([work, limit]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * When to post the recording notice (epoch ms): `earliest`, or `notBefore` when
+ * that is later. A missing or unreadable `notBefore` never holds the notice back.
+ */
+export function joinNoticePostTime(earliest: number, notBefore?: string): number {
+  return Math.max(earliest, Date.parse(notBefore ?? '') || 0);
+}
+
+/** Wait until `epochMs`. Returns false as soon as `shouldStop` turns true. */
+export async function waitUntil(epochMs: number, shouldStop: () => boolean): Promise<boolean> {
+  while (!shouldStop()) {
+    const left = epochMs - Date.now();
+    if (left <= 0) return true;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(left, 500)));
+  }
+  return false;
+}
+
+/** Outcome of posting the recording notice; `detail` is meant for logs. */
+export interface JoinNoticeResult {
+  posted: boolean;
+  detail: string;
+}
+
 /**
  * Configuration for injecting chat messages into the transcription stream.
  * When provided, chat messages from other participants are published to the
@@ -364,6 +406,268 @@ export class MeetingChatService {
         (window as any).__vexaChatSendInFlight = false;
       });
     } catch {}
+  }
+
+  /**
+   * Post the recording notice to the Google Meet chat, once.
+   *
+   * Meet has two chat surfaces (both observed on 2026-12-22):
+   * - "meet": Meet's own chat, a textarea in the side panel. Messages sent
+   *   before a participant joined are hidden from them unless pinned, so the
+   *   notice is pinned for those who join later.
+   * - "google_chat": meetings scheduled in Calendar embed Google Chat in an
+   *   iframe. Messages stay in the conversation, so there is nothing to pin.
+   *
+   * Separate from sendGoogleMeetChat(): signed-in bots get Meet in the account
+   * language (Japanese), and the page always contains a second editor with its
+   * own send button ("Gemini に相談"). Everything here is scoped to the chat side
+   * panel (data-panel-id="2"), which does not depend on the UI language.
+   *
+   * Never throws. `posted` is true only when the chat input was emptied after
+   * pressing Enter. Once Enter was pressed there is no retry, so the notice can
+   * never appear twice. The embedded Google Chat is removed from the page at the
+   * end: it keeps ~0.3 GiB for the whole meeting, even with the panel closed.
+   */
+  async postJoinNotice(
+    text: string,
+    options: { maxAttempts?: number; shouldStop?: () => boolean } = {},
+  ): Promise<JoinNoticeResult> {
+    if (this.platform !== 'google_meet' || !text) return { posted: false, detail: 'not applicable' };
+    const { maxAttempts = 3, shouldStop = () => false } = options;
+    const opened = { panel: false };
+    const result = await this.postJoinNoticeWithRetries(text, maxAttempts, shouldStop, opened);
+    if (opened.panel) await this.removeEmbeddedChat(result.posted ? 10000 : 0, shouldStop);
+    return result;
+  }
+
+  private async postJoinNoticeWithRetries(
+    text: string,
+    maxAttempts: number,
+    shouldStop: () => boolean,
+    opened: { panel: boolean },
+  ): Promise<JoinNoticeResult> {
+    let detail = '';
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (this.page.isClosed() || shouldStop()) return { posted: false, detail: 'bot is leaving' };
+      try {
+        const work = this.tryPostJoinNotice(text, shouldStop, opened);
+        const outcome = await within(work, 60000).catch(async (err) => {
+          if (!(err instanceof TimeLimitError)) throw err;
+          // Meet stopped answering. The notice may or may not be out, so do not
+          // retry, but let the participant roster use the side panel again.
+          await this.releaseGoogleMeetPanelLock();
+          return { posted: false, retry: false, detail: 'gave up waiting, outcome unknown' };
+        });
+        detail = outcome.detail;
+        if (!outcome.retry) {
+          log(`[Chat] ${outcome.posted ? '✅' : '❌'} Recording notice: ${detail} (attempt ${attempt})`);
+          return { posted: outcome.posted, detail };
+        }
+      } catch (err: any) {
+        detail = String(err?.message || err).split('\n')[0];
+      }
+      log(`[Chat] Recording notice attempt ${attempt}/${maxAttempts} failed: ${detail}`);
+      if (attempt < maxAttempts) await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+    log('[Chat] ❌ Recording notice was NOT posted');
+    return { posted: false, detail };
+  }
+
+  private async tryPostJoinNotice(
+    text: string,
+    shouldStop: () => boolean,
+    opened: { panel: boolean },
+  ): Promise<JoinNoticeResult & { retry: boolean }> {
+    if (!(await this.acquireGoogleMeetPanelLock())) {
+      return { posted: false, retry: true, detail: 'side panel is busy' };
+    }
+
+    const panel = 'aside [data-panel-id="2"]';
+    const toggle = this.page.locator('button[data-panel-id="2"]').first();
+    const surfaces = [
+      { kind: 'meet' as const, input: this.page.locator(`${panel} textarea`).first() },
+      {
+        kind: 'google_chat' as const,
+        input: this.page.frameLocator(EMBEDDED_CHAT).first()
+          .locator('[role="textbox"][contenteditable="true"]').first(),
+      },
+    ];
+    let openedHere = false;
+    try {
+      // Longer than one attempt can take; shortened again below.
+      await this.pauseAloneCheck(90000);
+      // Meet hides the toolbar after a few seconds without pointer activity.
+      await this.page.mouse.move(640, 360);
+      await this.page.mouse.move(960, 540);
+      await toggle.waitFor({ state: 'visible', timeout: 5000 });
+      if ((await toggle.getAttribute('aria-expanded')) !== 'true') {
+        await toggle.click({ timeout: 5000 });
+        openedHere = true;
+        opened.panel = true;
+      }
+
+      // Wait for whichever surface this meeting uses to become writable.
+      let surface: (typeof surfaces)[number] | undefined;
+      let sawDisabledInput = false;
+      const readyBy = Date.now() + 10000;
+      while (!surface && Date.now() < readyBy) {
+        for (const candidate of surfaces) {
+          // isVisible() has no time limit of its own and never returns when the
+          // embedded frame is frozen.
+          if (!(await within(candidate.input.isVisible(), 2000).catch(() => false))) continue;
+          if (await candidate.input.isEnabled({ timeout: 1000 })) {
+            surface = candidate;
+            break;
+          }
+          sawDisabledInput = true;
+        }
+        if (!surface) await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+      if (!surface) {
+        // A disabled input means the host turned chat off for participants.
+        return sawDisabledInput
+          ? { posted: false, retry: false, detail: 'NOT posted, chat is turned off' }
+          : { posted: false, retry: true, detail: 'no chat input' };
+      }
+      const { kind, input } = surface;
+      const readInput = async () =>
+        (await within(kind === 'meet'
+          ? input.inputValue({ timeout: 1000 })
+          : input.innerText({ timeout: 1000 }), 2000)).trim();
+
+      const knownMessageIds = await this.page
+        .locator(`${panel} div[data-message-id]`)
+        .evaluateAll((nodes) => nodes.map((node) => node.getAttribute('data-message-id') || ''));
+      await input.fill(text, { timeout: 5000 });
+      if ((await readInput()) !== text) {
+        return { posted: false, retry: true, detail: 'chat input was replaced while typing' };
+      }
+      if (shouldStop()) {
+        await input.fill('', { timeout: 1000 });
+        return { posted: false, retry: false, detail: 'NOT posted, bot is leaving' };
+      }
+      // Lets the observer label this message as the bot's own.
+      this.recentlySentTexts.add(text);
+      setTimeout(() => this.recentlySentTexts.delete(text), 30000);
+
+      // From here on a failure must not lead to a retry: it could post twice.
+      try {
+        await input.press('Enter', { timeout: 5000 });
+        const deadline = Date.now() + 3000;
+        while (Date.now() < deadline) {
+          if ((await readInput()) === '') {
+            if (kind === 'google_chat') return { posted: true, retry: false, detail: 'posted to Google Chat' };
+            const pinned = await this.pinJoinNotice(text, knownMessageIds);
+            return { posted: true, retry: false, detail: pinned ? 'posted and pinned' : 'posted, NOT pinned' };
+          }
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+      } catch (err: any) {
+        log(`[Chat] Recording notice confirmation failed: ${err?.message || err}`);
+      }
+      return { posted: false, retry: false, detail: 'sent but NOT confirmed' };
+    } finally {
+      if (openedHere && !this.page.isClosed()) {
+        try {
+          if ((await toggle.getAttribute('aria-expanded', { timeout: 1000 })) === 'true') {
+            await toggle.click({ timeout: 3000 });
+          }
+        } catch (err: any) {
+          log(`[Chat] Could not close the chat panel: ${err?.message || err}`);
+        }
+      }
+      await this.pauseAloneCheck(30000).catch(() => undefined);
+      await this.releaseGoogleMeetPanelLock();
+    }
+  }
+
+  /**
+   * Opening the chat closes the People panel, so the bot can look alone until the
+   * roster has reopened it (every 15 s at most). recording.ts counts no alone time
+   * until then. A deadline rather than a flag: it always runs out by itself.
+   */
+  private async pauseAloneCheck(ms: number): Promise<void> {
+    if (this.page.isClosed()) return;
+    await this.page.evaluate((duration) => {
+      (window as any).__vexaAloneCheckPausedUntil = Date.now() + duration;
+    }, ms);
+  }
+
+  /** Free the embedded Google Chat once `deliveryMs` have passed for sending. */
+  private async removeEmbeddedChat(deliveryMs: number, shouldStop: () => boolean): Promise<void> {
+    try {
+      const frames = this.page.locator(EMBEDDED_CHAT);
+      if (this.page.isClosed() || (await within(frames.count(), 3000)) === 0) return;
+      const until = Date.now() + deliveryMs;
+      while (Date.now() < until && !shouldStop()) await new Promise((resolve) => setTimeout(resolve, 200));
+      if (this.page.isClosed()) return;
+      await within(frames.evaluateAll((nodes) => nodes.forEach((node) => node.remove())), 3000);
+      log('[Chat] Embedded Google Chat released');
+    } catch (err: any) {
+      log(`[Chat] Could not release the embedded Google Chat: ${err?.message || err}`);
+    }
+  }
+
+  /**
+   * Pin the notice that was just posted in Meet's own chat; the panel must be
+   * open. Best effort: returns whether Meet confirmed the pin.
+   */
+  private async pinJoinNotice(text: string, knownMessageIds: string[]): Promise<boolean> {
+    const okButton = this.page.locator('[role="dialog"] button[data-mdc-dialog-action="ok"]:visible');
+    let clickedPin = false;
+    try {
+      // Only ever confirm the dialog that our own click opened.
+      if ((await okButton.count()) > 0) {
+        log('[Chat] Recording notice not pinned: another dialog is open');
+        return false;
+      }
+      // Meet replaces the local copy of the message with the delivered one.
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      const messages = this.page.locator('aside [data-panel-id="2"] div[data-message-id]').filter({ hasText: text });
+      // An earlier notice may still be pinned here (the bot rejoined); clicking
+      // its button would unpin it. Only a message that was not there before counts.
+      let index = -1;
+      const listedBy = Date.now() + 5000;
+      while (index < 0 && Date.now() < listedBy) {
+        const ids = await messages.evaluateAll((nodes) => nodes.map((node) => node.getAttribute('data-message-id') || ''));
+        index = ids.findIndex((id) => id && !knownMessageIds.includes(id));
+        if (index < 0) await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+      if (index < 0) {
+        log('[Chat] Recording notice not pinned: the new message is not listed');
+        return false;
+      }
+      const message = messages.nth(index);
+      const pin = message.locator('button[data-message-id]').first();
+      await message.hover({ timeout: 3000 }); // the pin button only shows on hover
+      const labelBefore = await pin.getAttribute('aria-label', { timeout: 3000 });
+      await pin.click({ timeout: 3000 });
+      clickedPin = true;
+
+      // The label turns from "pin" into "unpin", in any UI language.
+      const clickedAt = Date.now();
+      let confirmed = false;
+      while (Date.now() - clickedAt < 6000) {
+        if (!confirmed && Date.now() - clickedAt < 2500 && (await okButton.count()) > 0) {
+          await okButton.last().click({ timeout: 3000 });
+          confirmed = true;
+        }
+        if ((await pin.getAttribute('aria-label', { timeout: 1000 })) !== labelBefore) return true;
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+      log('[Chat] Recording notice not pinned: Meet did not confirm');
+    } catch (err: any) {
+      log(`[Chat] Recording notice not pinned: ${err?.message || err}`);
+    }
+    if (!clickedPin) return false;
+    // Do not leave a modal dialog covering the meeting.
+    try {
+      const cancel = this.page.locator('[role="dialog"] button[data-mdc-dialog-action="cancel"]:visible');
+      if ((await cancel.count()) > 0) await cancel.last().click({ timeout: 2000 });
+    } catch (err: any) {
+      log(`[Chat] Could not close the pin dialog: ${err?.message || err}`);
+    }
+    return false;
   }
 
   private async sendGoogleMeetChat(text: string): Promise<boolean> {
