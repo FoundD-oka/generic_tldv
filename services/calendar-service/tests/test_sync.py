@@ -77,6 +77,8 @@ async def test_schedule_upcoming_bots_uses_kabosu_defaults_and_attaches_calendar
         "max_time_left_alone": sync.KABOSU_POST_MEETING_AUTO_STOP_TIMEOUT_MS,
     }
     assert captured["json"]["native_meeting_id"] == "abc-defg-hij"
+    # meeting-api posts the recording notice two minutes after this time.
+    assert captured["json"]["scheduled_start_time"] == "2026-07-03T10:00:00+00:00"
     assert captured["headers"]["X-API-Key"] == sync.BOT_API_TOKEN
     assert captured["headers"]["X-User-ID"] == str(sync.KABOSU_BOT_OWNER_USER_ID)
     assert captured["headers"]["X-User-Scopes"] == "bot,tx,browser"

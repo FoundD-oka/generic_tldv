@@ -24,7 +24,55 @@ Syncs Google Calendar events and automatically schedules meeting bots to join up
 
 All `/calendar/*` endpoints accept `user_id` as a query parameter.
 
+### Google ログイン切れ → Discord 通知
+
+Bot の保存済み Google ログインが切れると、`sync_loop` が `KABOSU_DISCORD_DEFAULT_CHANNEL_ID` へ1通投稿する
+（`app/login_alert.py`）。同じ会議では二度送らず、送ってから6時間以内の失敗はまとめて黙る。
+失敗のあとにログイン状態での参加が成功していれば送らない。
+`KABOSU_LOGIN_ALERT_ENABLED=false` で止められる。送り先を分けるときは `KABOSU_LOGIN_ALERT_CHANNEL_ID`、
+間隔を変えるときは `KABOSU_LOGIN_ALERT_COOLDOWN_HOURS`（既定6）と `KABOSU_LOGIN_ALERT_LOOKBACK_HOURS`（既定24）を使う。
+どれも今の `deploy/compose/docker-compose.yml` は渡していないので、使うときは calendar-service の `environment` に足す。
+
 ### Drive export 完了 → Discord 通知
+
+packageモードでは、カレンダー経由・手動参加ともに同じ条件で処理する。
+カレンダーのタイトルまたは手動入力タイトルがあれば、再文字起こし後に議事録を生成して送付する。
+どちらのタイトルもない（空白だけを含む）場合は、Geminiでの全録音再文字起こしまでで終了し、
+議事録生成・Drive保存・Discord送付は実行しない。従来のcalendar-only設定よりこの条件を優先する。
+過去に滞留した手動会議は、更新だけでは一括送信せず、新たな再処理等でキューへ登録したときに対象にする。
+
+`KABOSU_POST_MEETING_PACKAGE_ENABLED=true` のときは、会議終了後に全録音のGemini
+再文字起こしが成功するまで送付しない。meeting-apiの
+`DEFERRED_TRANSCRIPTION_MODEL` に対応するGeminiモデル（稼働確認: `gemini-3.5-flash`）を
+指定し、transcription-serviceの既存Gemini認証を使う。話者イベントが取れなくても
+全録音を再処理し、Geminiの話者クラスタは保持する（実名を推測しない）。
+Geminiへの送信結果が不明な場合は、既存の手動照合待ちを維持し、重複課金を招く再送をしない。
+
+確定した全文をカボス本体の`kabosu-meeting-minutes`へ渡す。カボスの既存CLI・
+案件台帳/指摘参照・AI検品・補正・JSON/本文検証を使い、独自プロンプトでは生成しない。
+投稿先を先に確定してカボスへ渡し、そのチャンネルに対応する案件台帳を参照する。
+カボス側は`--no-post`で成果物を返し、検品済み議事録を上部、文字起こし全文を下部に
+結合したMarkdownを1ファイルだけDrive保存する（package_version=2）。
+全文を分割・切捨てせず渡し、未検品・別原文・不完全な結果は拒否する。
+
+保存と必要な共有設定が完了すると、Discordへ「議事録・文字起こし（1ファイル）」の
+1リンクを1通知で送る。受信側でもDB上のGemini成功・出力リンク・処理世代・統合本文hashを確認し、
+古い速報通知や未完成の組合せを拒否する。失敗時は既存のDriveジョブ再試行を使い、
+生成済み議事録と保存済みファイルIDを再利用する。既に通知済みの会議は自動再投稿しない。
+
+議事録のモデルと生成方式はカボスの既存設定を使う。会議アプリ側に議事録用モデル設定はない。
+Groqは既存の投稿先選択にのみ使用する。投稿時はカボスが参照したチャンネルへ固定し、
+権限エラーでも別案件へ転送しない。
+接続サービスは`services/kabosu-minutes-bridge/README.md`を参照。
+過去の独自生成キャッシュは再利用せず、カボス失敗時の独自生成フォールバックもない。
+
+継続運用では`.env`に`KABOSU_POST_MEETING_PACKAGE_ENABLED=true`を保存し、
+meeting-apiとcalendar-serviceの両方に同じ値を渡す。一度だけのシェル指定にしない。
+両サービスの稼働版は`MEETING_API_IMAGE`と`CALENDAR_SERVICE_IMAGE`で個別固定できる。
+未指定の場合は従来の`IMAGE_TAG`を使う。反映後は`docker compose config`の対象2サービスと
+実コンテナのイメージID・フラグ・コードhashを照合する。
+旧2ファイルの受信イベントは移行互換として処理できるが、新しい出力は常にversion 2。
+過去のDriveファイルを再出力するときは主ファイルIDを再利用し、古い議事録単独ファイルは削除しない。
 
 meeting-api が Drive への Markdown 議事録エクスポートを `done` にした直後、内部フック
 `drive_export.completed` を `POST /internal/webhooks/drive-export-completed` へ送る。
