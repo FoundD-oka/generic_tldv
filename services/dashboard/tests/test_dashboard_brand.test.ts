@@ -5,8 +5,8 @@ import { getDashboardCopy } from "@/lib/dashboard-copy";
 describe("resolveDashboardBrand", () => {
   it("uses Japanese Kabosu defaults when no brand env is set", () => {
     expect(resolveDashboardBrand({})).toEqual({
-      name: "カボス",
-      shortName: "カボス",
+      name: "録音カボス",
+      shortName: "録音カボス",
       slug: "kabosu",
       locale: "ja",
       botName: "カボス",
@@ -44,6 +44,20 @@ describe("resolveDashboardBrand", () => {
       })
     ).toMatchObject({
       slug: "kabosu",
+      issueUrl: "https://github.com/FoundD-oka/generic_tldv/issues/new?template=bug_report.md",
+    });
+  });
+});
+
+describe("録音カボスへの改名", () => {
+  it("keeps the kabosu slug and the bot name カボス when only the new product name is configured", () => {
+    expect(
+      resolveDashboardBrand({ DASHBOARD_BRAND_NAME: "録音カボス", DASHBOARD_LOCALE: "ja-JP" })
+    ).toMatchObject({
+      name: "録音カボス",
+      shortName: "録音カボス",
+      slug: "kabosu",
+      botName: "カボス",
       issueUrl: "https://github.com/FoundD-oka/generic_tldv/issues/new?template=bug_report.md",
     });
   });

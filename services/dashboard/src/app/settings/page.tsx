@@ -74,7 +74,7 @@ function SettingsContent() {
       if (result.success) {
         setConnectionStatus("connected");
         toast.success("接続に成功しました", {
-          description: "カボス APIに接続できました",
+          description: "録音カボス APIに接続できました",
         });
       } else {
         setConnectionStatus("error");
@@ -100,7 +100,7 @@ function SettingsContent() {
       <div>
         <h1 className="text-3xl font-bold tracking-tight">設定</h1>
         <p className="text-muted-foreground">
-          カボス ダッシュボードの接続設定を確認します
+          録音カボス ダッシュボードの接続設定を確認します
         </p>
       </div>
 
@@ -110,10 +110,10 @@ function SettingsContent() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
               <Settings className="h-5 w-5" />
-              カボス API設定
+              録音カボス API設定
             </CardTitle>
             <CardDescription>
-              カボスインスタンスへの接続情報です。これらの値は環境変数で管理されています。
+              録音カボスのサーバーへの接続情報です。これらの値は環境変数で管理されています。
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-6">
@@ -301,7 +301,7 @@ function SettingsContent() {
           </CardHeader>
           <CardContent>
             <pre className="bg-muted p-4 rounded-lg text-sm overflow-x-auto">
-{`# カボス API設定（必須）
+{`# 録音カボス API設定（必須）
 	VEXA_API_URL=<your-api-gateway-url>
 VEXA_ADMIN_API_KEY=your_admin_api_key_here
 
